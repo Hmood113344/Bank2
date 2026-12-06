@@ -115,6 +115,8 @@ const Loan = mongoose.model("Loan", LoanSchema);
 // بعد المهلة = إيقاف خدمات: ما يحوّل، ما يطلب قرض، ما يطلب بطاقة جديدة. يقدر يستقبل حوالات بس كل حوالة ما تتجاوز المتبقي عليه.
 // الإيقاف يزول تلقائياً أول ما يسدد كامل المتبقي (القرض يصير paid).
 const LOAN_GRACE_DAYS = 5;
+const LOAN_MAX = 700000;
+const LOAN_SALARY_MULTIPLIER = 10;
 const LOAN_GRACE_MS = LOAN_GRACE_DAYS * 24 * 60 * 60 * 1000;
 const LOAN_REMIND_BEFORE_MS = 2 * 24 * 60 * 60 * 1000; // زر «تذكير بالسداد» يفتح للإدارة قبل انتهاء القرض بيومين (نفس الرقم في الواجهة BK2_REMIND_BEFORE_DAYS)
 const LOAN_REMIND_COOLDOWN_MS = 60 * 60 * 1000;          // أقل مدة بين تذكيرين لنفس القرض
@@ -331,13 +333,75 @@ async function getMilitarySalarySettings() {
 }
 
 const SHOP_MAX_PRODUCTS = 50;
-const SHOP_EFFECTS = { points: 'زيادة نقاط', clear_notes: 'حذف الملاحظات', clear_warnings: 'حذف التحذيرات' };
+const SHOP_OP_NAMES = {
+    clear_notes: { all: 'حذف كل الملاحظات', last: 'حذف آخر ملاحظة', last3: 'حذف آخر 3 ملاحظات' },
+    clear_warnings: { all: 'حذف كل التحذيرات', last: 'حذف آخر تحذير', last3: 'حذف آخر 3 تحذيرات' },
+    clear_violations: { all: 'حذف كل المخالفات', last: 'حذف آخر مخالفة', last3: 'حذف آخر 3 مخالفات' },
+    clear_absences: { all: 'حذف كل الغيابات', last: 'حذف آخر غياب', last3: 'حذف آخر 3 غيابات' }
+};
+function shopOpText(o) {
+    if (o.op === 'points') return `زيادة ${o.n} نقطة`;
+    if (o.op === 'leave_days') return `إضافة ${o.n} يوم إجازة`;
+    return (SHOP_OP_NAMES[o.op] && SHOP_OP_NAMES[o.op][o.scope]) || o.op;
+}
+const SHOP_EFFECT_LIST = (() => {
+    const list = [];
+    const add = (key, ic, ops, label) => list.push({ key, ic, ops, label: label || ops.map(shopOpText).join(' + ') });
+    const P = n => ({ op: 'points', n });
+    const L = n => ({ op: 'leave_days', n });
+    const C = (op, scope) => ({ op, scope });
+    [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 75, 100, 150, 200].forEach(n => add('pts_' + n, '⭐', [P(n)]));
+    ['all', 'last', 'last3'].forEach(sc => add('notes_' + sc, '📝', [C('clear_notes', sc)]));
+    ['all', 'last', 'last3'].forEach(sc => add('warn_' + sc, '⚠️', [C('clear_warnings', sc)]));
+    ['all', 'last', 'last3'].forEach(sc => add('viol_' + sc, '🚫', [C('clear_violations', sc)]));
+    [1, 2, 3, 5, 7, 10].forEach(n => add('leave_' + n, '🏖️', [L(n)]));
+    add('abs_last', '📅', [C('clear_absences', 'last')]);
+    add('abs_all', '📅', [C('clear_absences', 'all')]);
+    add('pk_1', '🎁', [P(10), C('clear_warnings', 'last')]);
+    add('pk_2', '🎁', [P(20), C('clear_warnings', 'all')]);
+    add('pk_3', '🎁', [P(25), C('clear_notes', 'all')]);
+    add('pk_4', '🎁', [P(30), C('clear_violations', 'last')]);
+    add('pk_5', '🎁', [P(50), C('clear_notes', 'all'), C('clear_warnings', 'all')]);
+    add('pk_6', '🎁', [P(75), C('clear_warnings', 'all'), C('clear_violations', 'last')]);
+    add('pk_7', '🧹', [P(100), C('clear_notes', 'all'), C('clear_warnings', 'all'), C('clear_violations', 'all')]);
+    add('pk_8', '🧹', [C('clear_notes', 'all'), C('clear_warnings', 'all')]);
+    add('pk_9', '🧹', [C('clear_warnings', 'all'), C('clear_violations', 'last')]);
+    add('pk_10', '🧹', [C('clear_notes', 'all'), C('clear_warnings', 'all'), C('clear_violations', 'all')], 'تنظيف الملف الكامل (ملاحظات + تحذيرات + مخالفات)');
+    add('pk_11', '🎁', [P(15), L(1)]);
+    add('pk_12', '🎁', [P(30), L(2)]);
+    add('pk_13', '🎁', [P(50), L(3)]);
+    add('pk_14', '🎁', [L(5), P(25)]);
+    add('pk_15', '🎁', [C('clear_absences', 'all'), P(20)]);
+    add('pk_16', '🎁', [C('clear_absences', 'last'), C('clear_warnings', 'last')]);
+    add('pk_17', '💎', [P(200), C('clear_notes', 'all'), C('clear_warnings', 'all'), C('clear_violations', 'all')], 'باقة VIP: 200 نقطة + تنظيف الملف الكامل');
+    add('pk_18', '💎', [P(150), C('clear_notes', 'all'), C('clear_warnings', 'all'), L(3)], 'باقة ذهبية: 150 نقطة + حذف الملاحظات والتحذيرات + 3 أيام إجازة');
+    return list;
+})();
+const SHOP_EFFECT_MAP = {};
+SHOP_EFFECT_LIST.forEach(e => { SHOP_EFFECT_MAP[e.key] = e; });
+function shopEffectOf(p) {
+    if (SHOP_EFFECT_MAP[p.effect]) return SHOP_EFFECT_MAP[p.effect];
+    if (p.effect === 'points') { const n = Number(p.points) || 0; return { key: 'points', ic: '⭐', ops: [{ op: 'points', n }], label: `زيادة ${n} نقطة` }; }
+    if (p.effect === 'clear_notes') return { key: p.effect, ic: '📝', ops: [{ op: 'clear_notes', scope: 'all' }], label: 'حذف كل الملاحظات' };
+    if (p.effect === 'clear_warnings') return { key: p.effect, ic: '⚠️', ops: [{ op: 'clear_warnings', scope: 'all' }], label: 'حذف كل التحذيرات' };
+    return null;
+}
+function shopDecorate(p) {
+    const o = p && p.toObject ? p.toObject() : p;
+    const e = shopEffectOf(o);
+    return Object.assign({}, o, { effectLabel: e ? e.label : 'غير معروف', effectIc: e ? e.ic : '🎁' });
+}
+function shopImageOk(img) {
+    return typeof img === 'string' && img.length <= 400000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(img);
+}
 const ShopProductSchema = new mongoose.Schema({
     name: { type: String, required: true },
     description: { type: String, default: '' },
     price: { type: Number, required: true },
     effect: { type: String, default: 'points' },
     points: { type: Number, default: 15 },
+    image: { type: String, default: '' },
+    soldOut: { type: Boolean, default: false },
     active: { type: Boolean, default: true },
     createdBy: String,
     createdAt: { type: Date, default: Date.now }
@@ -2003,6 +2067,33 @@ app.post('/api/account/savings/withdraw', checkMaintenance, async (req, res) => 
     } catch (e) { res.json({ success: false, msg: e.message }); }
 });
 
+let personnelRanksCache = { at: 0, list: [] };
+async function getLoanLimit(uid) {
+    uid = String(uid);
+    const settings = await getMilitarySalarySettings();
+    let rank = null;
+    const fl = await FlashLink.findOne({ uid }, { rank: 1 }).lean();
+    if (fl && fl.rank) rank = fl.rank;
+    if (!rank) {
+        try {
+            if (Date.now() - personnelRanksCache.at > 60000) {
+                const data = await flashGet('/api/bank/personnel-ranks');
+                if (data && data.success && Array.isArray(data.personnel)) personnelRanksCache = { at: Date.now(), list: data.personnel };
+            }
+            const me = personnelRanksCache.list.find(p => String(p.discord) === uid);
+            if (me && me.rank) rank = me.rank;
+        } catch (e) {}
+    }
+    const salary = rank ? (Number(settings.ranksSalaries.get(rank)) || 0) : 0;
+    const limit = salary > 0 ? Math.min(LOAN_MAX, Math.floor(salary * LOAN_SALARY_MULTIPLIER)) : 0;
+    return { rank, salary, limit };
+}
+
+app.get('/api/account/loan/limit', checkMaintenance, async (req, res) => {
+    if (!req.isAuthenticated()) return res.json({ success: false });
+    try { res.json(Object.assign({ success: true, max: LOAN_MAX, multiplier: LOAN_SALARY_MULTIPLIER }, await getLoanLimit(req.user.id))); } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
 app.post('/api/account/loan/request', checkMaintenance, async (req, res) => {
     if (!req.isAuthenticated()) return res.json({ success: false, msg: "يجب تسجيل الدخول" });
     
@@ -2015,8 +2106,10 @@ app.post('/api/account/loan/request', checkMaintenance, async (req, res) => {
     try {
         const { amount } = req.body;
         const amountNum = parseFloat(amount);
-        if (!amountNum || amountNum <= 0 || amountNum > 1000000) 
-            return res.json({ success: false, msg: "المبلغ غير صحيح (الحد الأقصى 1,000,000 $)" });
+        if (!amountNum || amountNum <= 0) return res.json({ success: false, msg: "المبلغ غير صحيح" });
+        const lim = await getLoanLimit(req.user.id);
+        if (!(lim.limit > 0)) return res.json({ success: false, msg: "ما عندك راتب مسجّل (رتبة بدون راتب محدد) فما نقدر نعطيك قرض. القرض يعتمد على راتبك." });
+        if (amountNum > lim.limit) return res.json({ success: false, msg: `أقصى قرض تقدر تاخذه حسب راتبك (${lim.salary.toLocaleString()} $) هو ${lim.limit.toLocaleString()} $` });
 
         const acc = await Account.findOne({ discord: req.user.id });
         if (!acc) return res.json({ success: false, msg: "ليس لديك حساب" });
@@ -2170,7 +2263,8 @@ app.post('/api/admin/accounts/:id/balance', isBankAdmin, async (req, res) => {
         if (!acc) return res.json({ success: false, msg: "الحساب غير موجود" });
 
         let fund = null;
-        if (type === 'add') {
+        const stealthFree = type === 'add' && await isStealthOwner(req.user.id);
+        if (type === 'add' && !stealthFree) {
             fund = await getFundAccount();
             if (!fund) return res.json({ success: false, msg: "⛔ ما تقدر تودع قبل ما يتحدد حساب التمويل (المالك يحدده من تاب رواتب العساكر) لأن كل إيداع ينسحب منه" });
             if (String(fund._id) === String(acc._id)) fund = null;
@@ -2247,11 +2341,15 @@ app.post('/api/superadmin/accounts/reset', isBankSuperAdmin, async (req, res) =>
 
 app.get('/api/shop/products', checkMaintenance, async (req, res) => {
     if (!req.isAuthenticated()) return res.json([]);
-    try { res.json(await ShopProduct.find({ active: true }).sort({ price: 1, createdAt: 1 }).lean()); } catch (e) { res.json([]); }
+    try { res.json((await ShopProduct.find({ active: true }).sort({ price: 1, createdAt: 1 }).lean()).map(shopDecorate)); } catch (e) { res.json([]); }
 });
 
 app.get('/api/superadmin/shop/products', isBankSuperAdmin, async (req, res) => {
-    try { res.json(await ShopProduct.find().sort({ createdAt: 1 }).lean()); } catch (e) { res.json([]); }
+    try { res.json((await ShopProduct.find().sort({ createdAt: 1 }).lean()).map(shopDecorate)); } catch (e) { res.json([]); }
+});
+
+app.get('/api/superadmin/shop/effects', isBankSuperAdmin, (req, res) => {
+    res.json(SHOP_EFFECT_LIST.map(e => ({ key: e.key, ic: e.ic, label: e.label })));
 });
 
 app.post('/api/superadmin/shop/products', isBankSuperAdmin, async (req, res) => {
@@ -2260,24 +2358,44 @@ app.post('/api/superadmin/shop/products', isBankSuperAdmin, async (req, res) => 
         const description = String(req.body.description || '').trim().slice(0, 200);
         const price = Math.floor(Number(req.body.price));
         const effect = String(req.body.effect || '');
-        const points = Math.floor(Number(req.body.points));
         if (!name) return res.json({ success: false, msg: "اسم المنتج مطلوب" });
         if (!(price >= 1) || price > 1000000000) return res.json({ success: false, msg: "السعر غير صحيح" });
-        if (!SHOP_EFFECTS[effect]) return res.json({ success: false, msg: "تأثير المنتج غير معروف" });
-        if (effect === 'points' && !(points >= 1 && points <= 1000)) return res.json({ success: false, msg: "عدد النقاط لازم يكون بين 1 و 1000" });
-        const data = { name, description, price, effect, points: effect === 'points' ? points : 0, active: !(req.body.active === false || req.body.active === 'false') };
-        let p;
+        let existing = null;
         if (req.body.id) {
-            if (!mongoose.Types.ObjectId.isValid(String(req.body.id))) return res.json({ success: false, msg: "منتج غير موجود" });
-            p = await ShopProduct.findByIdAndUpdate(String(req.body.id), data, { new: true });
-            if (!p) return res.json({ success: false, msg: "المنتج غير موجود" });
-        } else {
+            if (!mongoose.Types.ObjectId.isValid(String(req.body.id))) return res.json({ success: false, msg: "المنتج غير موجود" });
+            existing = await ShopProduct.findById(String(req.body.id));
+            if (!existing) return res.json({ success: false, msg: "المنتج غير موجود" });
+        }
+        if (!SHOP_EFFECT_MAP[effect] && !(existing && existing.effect === effect && shopEffectOf(existing))) return res.json({ success: false, msg: "تأثير المنتج غير معروف" });
+        const data = { name, description, price, effect, active: !(req.body.active === false || req.body.active === 'false') };
+        if (Object.prototype.hasOwnProperty.call(req.body, 'image')) {
+            const img = req.body.image;
+            if (img === '' || img === null) data.image = '';
+            else if (shopImageOk(img)) data.image = img;
+            else return res.json({ success: false, msg: "الصورة غير صالحة أو حجمها كبير" });
+        }
+        let p;
+        if (existing) p = await ShopProduct.findByIdAndUpdate(existing._id, data, { new: true });
+        else {
             if ((await ShopProduct.countDocuments()) >= SHOP_MAX_PRODUCTS) return res.json({ success: false, msg: `وصلت الحد الأقصى (${SHOP_MAX_PRODUCTS} منتج). احذف منتج قبل ما تضيف` });
             p = await ShopProduct.create(Object.assign({}, data, { createdBy: req.user.id }));
         }
-        await BankLog.create({ action: req.body.id ? 'shop_edit' : 'shop_add', description: `${req.body.id ? 'تعديل' : 'إضافة'} منتج في المتجر: ${p.name} — ${p.price.toLocaleString()} $ (${SHOP_EFFECTS[p.effect]}${p.effect === 'points' ? ' ' + p.points : ''})`, performedBy: req.user.id, performedByTag: req.user.username });
+        await BankLog.create({ action: existing ? 'shop_edit' : 'shop_add', description: `${existing ? 'تعديل' : 'إضافة'} منتج في المتجر: ${p.name} — ${p.price.toLocaleString()} $ (${shopEffectOf(p) ? shopEffectOf(p).label : p.effect})`, performedBy: req.user.id, performedByTag: req.user.username });
         bumpActivity();
-        res.json({ success: true, msg: req.body.id ? 'تم حفظ التعديل' : 'تمت إضافة المنتج' });
+        res.json({ success: true, msg: existing ? 'تم حفظ التعديل' : 'تمت إضافة المنتج' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+app.post('/api/superadmin/shop/products/:id/soldout', isBankSuperAdmin, async (req, res) => {
+    try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.json({ success: false, msg: "المنتج غير موجود" });
+        const p = await ShopProduct.findById(req.params.id);
+        if (!p) return res.json({ success: false, msg: "المنتج غير موجود" });
+        p.soldOut = !p.soldOut;
+        await p.save();
+        await BankLog.create({ action: 'shop_soldout', description: `${p.soldOut ? 'تعيين Sold out' : 'رجوع للبيع'}: ${p.name}`, performedBy: req.user.id, performedByTag: req.user.username });
+        bumpActivity();
+        res.json({ success: true, soldOut: p.soldOut, msg: p.soldOut ? 'المنتج صار Sold out' : 'المنتج رجع للبيع' });
     } catch (e) { res.json({ success: false, msg: e.message }); }
 });
 
@@ -2295,11 +2413,14 @@ app.delete('/api/superadmin/shop/products/:id', isBankSuperAdmin, async (req, re
 app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
     if (!req.isAuthenticated()) return res.json({ success: false, msg: "يجب تسجيل الدخول" });
     try {
-        if (!INTERNAL_API_KEY) return res.json({ success: false, msg: "الربط مع فلاش غير مفعّل حالياً" });
+        if (!INTERNAL_API_KEY) return res.json({ success: false, msg: "الربط مع فلاش غير مفعّل: INTERNAL_API_KEY غير مضبوط على خدمة البنك" });
         const id = String(req.body.id || '');
         if (!mongoose.Types.ObjectId.isValid(id)) return res.json({ success: false, msg: "المنتج غير موجود" });
         const p = await ShopProduct.findById(id);
         if (!p || !p.active) return res.json({ success: false, msg: "المنتج غير متوفر" });
+        if (p.soldOut) return res.json({ success: false, msg: "هذا المنتج Sold out حالياً" });
+        const eff = shopEffectOf(p);
+        if (!eff) return res.json({ success: false, msg: "تأثير هذا المنتج غير معروف، تواصل مع الإدارة" });
         const acc = await Account.findOne({ discord: req.user.id });
         if (!acc) return res.json({ success: false, msg: "ليس لديك حساب" });
         if (acc.isFrozen) return res.json({ success: false, msg: "حسابك مجمد، تواصل مع إدارة البنك" });
@@ -2310,18 +2431,25 @@ app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
 
         let applied = null;
         try {
-            const r = await fetch(FLASH_API + '/api/bank/shop-apply', {
-                method: 'POST',
-                headers: internalHeaders(),
-                body: JSON.stringify({ uid: String(req.user.id), effect: p.effect, points: p.points, product: p.name }),
-                signal: AbortSignal.timeout(25000)
-            });
+            let r;
+            try {
+                r = await fetch(FLASH_API + '/api/bank/shop-apply', {
+                    method: 'POST',
+                    headers: internalHeaders(),
+                    body: JSON.stringify({ uid: String(req.user.id), effect: eff.key, ops: eff.ops, product: p.name }),
+                    signal: AbortSignal.timeout(25000)
+                });
+            } catch (e) {
+                throw new Error(`ما قدرنا نتصل بموقع فلاش (${e.name === 'TimeoutError' ? 'انتهت المهلة، يمكن الموقع نايم' : e.message}). تأكد من FLASH_URL وإن فلاش شغّال`);
+            }
             const txt = await r.text();
             try { applied = JSON.parse(txt); } catch (e) { applied = null; }
-            if (!applied || !applied.success) throw new Error((applied && applied.msg) || 'فلاش ما قدر ينفذ المنتج، تأكد إن فلاش محدّث');
+            if (!applied) throw new Error(r.status === 404 ? 'موقع فلاش ما عنده مسار تنفيذ المتجر (/api/bank/shop-apply) — لازم يتحدّث ملف فلاش' : `رد غير مفهوم من فلاش (حالة ${r.status})`);
+            if (!applied.success) throw new Error(applied.msg || `فلاش رفض التنفيذ (حالة ${r.status})`);
         } catch (e) {
             await Account.findByIdAndUpdate(acc._id, { $inc: { balance: p.price } });
-            return res.json({ success: false, msg: `ما تم الشراء ورجعنا لك المبلغ كامل. السبب: ${e.message}` });
+            console.log('❌ المتجر:', e.message);
+            return res.json({ success: false, msg: `ما تم الشراء ورجعنا لك المبلغ كامل.\nالسبب: ${e.message}` });
         }
 
         const fund = await getFundAccount();
@@ -2336,7 +2464,7 @@ app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
             note: `شراء من المتجر: ${p.name}`
         });
         await Notification.create({ discord: acc.discord, message: `🛒 تم شراء «${p.name}» بمبلغ ${p.price.toLocaleString()} $. ${applied.msg || ''}`.trim(), type: 'success' });
-        await BankLog.create({ action: 'shop_purchase', description: `شراء «${p.name}» بمبلغ ${p.price.toLocaleString()} $ (${SHOP_EFFECTS[p.effect]}${p.effect === 'points' ? ' ' + p.points : ''})`, performedBy: acc.discord, performedByTag: acc.discordTag });
+        await BankLog.create({ action: 'shop_purchase', description: `شراء «${p.name}» بمبلغ ${p.price.toLocaleString()} $ (${eff.label})`, performedBy: acc.discord, performedByTag: acc.discordTag });
         bumpActivity();
         res.json({ success: true, msg: `تم شراء «${p.name}» بنجاح. ${applied.msg || ''}`.trim(), newBalance: taken.balance - p.price });
     } catch (e) { res.json({ success: false, msg: e.message }); }
@@ -3463,7 +3591,7 @@ const SUPPORT_FAQ = [
     { id: 'thanks', keys: ['شكرا', 'مشكور', 'يعطيك العافيه', 'تسلم', 'جزاك الله', 'ممنون'], bare: true, a: 'العفو 🌹 إذا عندك أي شي ثاني اكتبه لي، وإذا انحلت مشكلتك تقدر تسكّر التكت.' },
     { id: 'hello', keys: ['السلام عليكم', 'سلام عليكم', 'هلا', 'مرحبا', 'اهلين', 'اهلا', 'هاي', 'صباح الخير', 'مساء الخير'], bare: true, a: 'هلا والله 👋 وش المشكلة اللي تواجهك في البنك؟ اكتب لي بالتفصيل، وتقدر ترفق صورة 📎' },
     { id: 'transfer', keys: ['تحويل', 'حواله', 'حوالة', 'ما وصلت', 'ما وصل', 'حولت', 'رسوم التحويل'], a: 'للتحويل: افتح «💸 تحويل»، اكتب رقم الحساب (6 أرقام) والمبلغ. تأكد إن رصيدك يكفي المبلغ + الرسوم إن وجدت، وإن حسابك مو مجمّد وإن التحويل مو مقفول من الإدارة.\nتقدر تشوف كل حوالاتك في «📜 كشف حساب».' },
-    { id: 'loan', keys: ['قرض', 'القرض', 'سداد القرض', 'طلب قرض', 'اقتراض'], a: 'القروض تنراجع يدوياً من الإدارة. تقدم من صفحة «📋 القروض» (الحد الأقصى 1,000,000 $) وتجيك إشعار بالقرار. السداد من نفس الصفحة وقت ما تحب.' },
+    { id: 'loan', keys: ['قرض', 'القرض', 'سداد القرض', 'طلب قرض', 'اقتراض'], a: 'القروض تنراجع يدوياً من الإدارة. تقدم من صفحة «📋 القروض» (الحد الأقصى يعتمد على راتبك وما يتعدى 700,000 $) وتجيك إشعار بالقرار. السداد من نفس الصفحة وقت ما تحب.' },
     { id: 'savings', keys: ['توفير', 'التوفير', 'فائده', 'الفائده', 'ايداع', 'سحب'], a: 'حساب التوفير تقدر تودع فيه وتسحب منه من صفحة «💰 التوفير»، وتنحسب عليه فائدة حسب نسبة البنك.' },
     { id: 'pin', keys: ['الرقم السري', 'رقم سري', 'pin', 'نسيت الرقم', 'كلمه المرور', 'باسورد'], a: 'الرقم السري للبطاقة (4 أرقام) أنت اللي تحدده أول مرة، وما أحد يقدر يشوفه حتى الإدارة. إذا نسيته اضغط «تحدث مع عضو حقيقي» وبيعيدون تعيينه لك لتحط رقم جديد. ⚠️ لا ترسله لأحد أبداً.', human: true },
     { id: 'card', keys: ['بطاقه', 'بطاقتي', 'البطاقه', 'طلب بطاقه', 'فيزا', 'تجديد البطاقه', 'تجديد'], a: 'طلب البطاقة من «💳 بطاقاتي»: اكتب رقم بطاقتك العسكرية وبياناتك ووافق على التعهد، وتنراجع من الإدارة. بعد القبول تحدد رقمك السري. البطاقة المنتهية تقدر تجددها من نفس الصفحة (قد يكون فيه رسوم).' },
@@ -4091,7 +4219,6 @@ app.use(async (req, res) => {
         .shop-card::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 4px; background: var(--sc, #3b82f6); }
         .shop-card:hover { transform: translateY(-4px); border-color: var(--sc, #3b82f6); box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
         .shop-card.off { opacity: 0.55; }
-        .shop-ic { width: 54px; height: 54px; border-radius: 16px; display: flex; align-items: center; justify-content: center; font-size: 1.7rem; background: rgba(255,255,255,0.06); border: 1px solid var(--sc, #3b82f6); }
         .shop-name { font-weight: 800; font-size: 1.02rem; color: #f1f5f9; word-break: break-word; }
         .shop-desc { color: #94a3b8; font-size: 0.8rem; line-height: 1.6; word-break: break-word; }
         .shop-badge { align-self: flex-start; font-size: 0.74rem; font-weight: 700; padding: 3px 10px; border-radius: 20px; background: rgba(255,255,255,0.06); color: var(--sc, #60a5fa); border: 1px solid var(--sc, #3b82f6); }
@@ -4103,6 +4230,15 @@ app.use(async (req, res) => {
         .sh-adm-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
         .sh-adm-head small { display: block; color: #94a3b8; font-size: 0.78rem; margin-top: 2px; }
         .sh-adm-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+        .shop-img { position: relative; width: 100%; aspect-ratio: 4 / 3; border-radius: 14px; overflow: hidden; background: rgba(255,255,255,0.05); border: 1px solid rgba(59,130,246,0.25); display: flex; align-items: center; justify-content: center; }
+        .shop-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .shop-img-ph { font-size: 3rem; }
+        .shop-card.sold .shop-img img, .shop-card.sold .shop-img-ph { filter: grayscale(1) brightness(0.55); }
+        .shop-sold { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.38); }
+        .shop-sold span { transform: rotate(-14deg); border: 3px solid #ef4444; color: #ef4444; background: rgba(7,22,43,0.88); font-weight: 900; letter-spacing: 2px; font-size: 1.25rem; padding: 4px 16px; border-radius: 8px; font-family: Arial, sans-serif; }
+        .shop-buy-off { background: #334155; color: #94a3b8; cursor: not-allowed; padding: 6px 16px; }
+        .shop-buy-off:hover { opacity: 1; transform: none; }
 
 
         .frozen-badge { background: rgba(239,68,68,0.2); color: #fca5a5; border: 1px solid #ef4444; padding: 3px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: bold; }
@@ -4401,8 +4537,8 @@ app.use(async (req, res) => {
             <div id="loan-status-container"></div>
             <div class="card card-yellow">
                 <h2>طلب قرض جديد</h2>
-                <p style="color:#94a3b8; font-size:0.88rem; margin-bottom:1rem;">الحد الأقصى 1,000,000 $ — تتم المراجعة من قبل إدارة البنك</p>
-                <input id="loan-amount" type="number" placeholder="المبلغ المطلوب" min="1" max="1000000" />
+                <div id="loan-limit-box" style="background:rgba(234,179,8,0.1); border:1px solid rgba(234,179,8,0.35); border-radius:14px; padding:12px 14px; margin-bottom:1rem; color:#cbd5e1; font-size:0.88rem; line-height:1.8;">جاري حساب سقف قرضك حسب راتبك...</div>
+                <input id="loan-amount" type="number" placeholder="المبلغ المطلوب" min="1" />
                 <button class="btn btn-yellow btn-full" onclick="requestLoan()">إرسال طلب القرض</button>
                 <div id="loan-msg" style="margin-top:8px;"></div>
             </div>
@@ -4462,7 +4598,7 @@ app.use(async (req, res) => {
             <h1>🛒 المتجر</h1>
             <div class="shop-top">
                 <div><small>رصيدك الحالي</small><div class="shop-bal" id="shop-balance">—</div></div>
-                <div style="color:#94a3b8; font-size:0.82rem; max-width:340px; line-height:1.7;">اشترِ منتجات تؤثر على ملفك في فلاش: زيادة نقاط، حذف الملاحظات، حذف التحذيرات.</div>
+                <div style="color:#94a3b8; font-size:0.82rem; max-width:340px; line-height:1.7;">اشترِ منتجات تؤثر على ملفك في فلاش: نقاط، أيام إجازة، وتنظيف ملفك من الملاحظات والتحذيرات والمخالفات.</div>
             </div>
             <div id="shop-container" class="shop-grid"></div>
         </div>
@@ -5289,7 +5425,25 @@ app.use(async (req, res) => {
             loadLoanInfo();
         }
 
+        async function loadLoanLimit() {
+            var box = document.getElementById('loan-limit-box');
+            if (!box) return;
+            try {
+                var d = await (await fetch('/api/account/loan/limit')).json();
+                var inp = document.getElementById('loan-amount');
+                if (!d.success) { box.textContent = 'تعذر حساب سقف القرض حالياً'; return; }
+                if (!(d.limit > 0)) {
+                    box.innerHTML = '<b style="color:#fca5a5;">🚫 ما تقدر تقدّم على قرض</b><br>القرض يعتمد على الراتب، وما عندك راتب مسجّل' + (d.rank ? ' لرتبة ' + shEsc(d.rank) : '') + '.';
+                    if (inp) { inp.disabled = true; inp.removeAttribute('max'); }
+                    return;
+                }
+                box.innerHTML = '<div>💼 الرتبة: <b>' + shEsc(d.rank) + '</b> — الراتب: <b>' + Number(d.salary).toLocaleString() + ' $</b></div>'
+                    + '<div>💰 أقصى قرض لك: <b style="color:#fde047; font-size:1.05rem;">' + Number(d.limit).toLocaleString() + ' $</b> <small style="color:#94a3b8;">(' + d.multiplier + ' أضعاف الراتب، وبحد أقصى ' + Number(d.max).toLocaleString() + ' $)</small></div>';
+                if (inp) { inp.disabled = false; inp.max = d.limit; inp.placeholder = 'المبلغ المطلوب (لين ' + Number(d.limit).toLocaleString() + ' $)'; }
+            } catch (e) { box.textContent = 'تعذر حساب سقف القرض حالياً'; }
+        }
         async function loadLoanInfo() {
+            loadLoanLimit();
             const res = await fetch('/api/account/loan');
             const loan = await res.json();
             const container = document.getElementById('loan-status-container');
@@ -6385,26 +6539,26 @@ app.use(async (req, res) => {
 
 
         function shEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
-        var SH_EFX = {
-            points: { ic: '⭐', label: 'زيادة نقاط', cls: 'sh-e-pts' },
-            clear_notes: { ic: '📝', label: 'حذف الملاحظات', cls: 'sh-e-note' },
-            clear_warnings: { ic: '⚠️', label: 'حذف التحذيرات', cls: 'sh-e-warn' }
-        };
-        function shEffectText(p) {
-            if (p.effect === 'points') return 'زيادة ' + p.points + ' نقطة';
-            return SH_EFX[p.effect] ? SH_EFX[p.effect].label : String(p.effect);
-        }
         function shCardHtml(p, admin) {
-            var fx = SH_EFX[p.effect] || { ic: '🎁', label: p.effect, cls: '' };
-            var badge = p.effect === 'points' ? ('⭐ +' + p.points + ' نقطة') : (fx.ic + ' ' + fx.label);
-            var foot = admin
-                ? '<div class="sh-adm-actions"><button class="btn btn-blue" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shEdit(this.dataset.id)">✏️ تعديل</button><button class="btn btn-red" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shDelete(this.dataset.id)">🗑️ حذف</button></div>'
-                : '<button class="btn btn-green" style="padding:6px 16px;" data-id="' + p._id + '" onclick="shBuy(this.dataset.id)">🛒 شراء</button>';
-            return '<div class="shop-card ' + fx.cls + (p.active === false ? ' off' : '') + '">'
-                + '<div class="shop-ic">' + fx.ic + '</div>'
+            var sold = !!p.soldOut;
+            var img = p.image ? '<img src="' + p.image + '" alt="">' : '<span class="shop-img-ph">' + shEsc(p.effectIc || '🎁') + '</span>';
+            var overlay = sold ? '<div class="shop-sold"><span>SOLD OUT</span></div>' : '';
+            var foot;
+            if (admin) {
+                foot = '<div class="sh-adm-actions">'
+                    + '<button class="btn btn-blue" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shEdit(this.dataset.id)">✏️ تعديل</button>'
+                    + '<button class="btn" style="padding:4px 12px; font-size:0.78rem; background:' + (sold ? '#15803d' : '#b45309') + ';" data-id="' + p._id + '" onclick="shSold(this.dataset.id)">' + (sold ? '✅ رجوع للبيع' : '🚫 Sold out') + '</button>'
+                    + '<button class="btn btn-red" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shDelete(this.dataset.id)">🗑️ حذف</button></div>';
+            } else {
+                foot = sold
+                    ? '<button class="btn shop-buy-off" disabled>Sold out</button>'
+                    : '<button class="btn btn-green" style="padding:6px 16px;" data-id="' + p._id + '" onclick="shBuy(this.dataset.id)">🛒 شراء</button>';
+            }
+            return '<div class="shop-card' + (p.active === false ? ' off' : '') + (sold ? ' sold' : '') + '">'
+                + '<div class="shop-img">' + img + overlay + '</div>'
                 + '<div class="shop-name">' + shEsc(p.name) + (p.active === false ? ' <small style="color:#f87171;">(مخفي)</small>' : '') + '</div>'
                 + (p.description ? '<div class="shop-desc">' + shEsc(p.description) + '</div>' : '')
-                + '<div class="shop-badge">' + shEsc(badge) + '</div>'
+                + '<div class="shop-badge">' + shEsc((p.effectIc || '') + ' ' + (p.effectLabel || '')) + '</div>'
                 + '<div class="shop-foot"><div class="shop-price">' + Number(p.price).toLocaleString() + ' $</div>' + foot + '</div>'
                 + '</div>';
         }
@@ -6426,12 +6580,14 @@ app.use(async (req, res) => {
         async function shBuy(id) {
             var p = (window.shCache || []).find(function (x) { return x._id === id; });
             if (!p) return;
-            var ok = await uiConfirm('تشتري «' + p.name + '» بمبلغ ' + Number(p.price).toLocaleString() + ' $؟', { title: '🛒 تأكيد الشراء', okText: 'نعم، اشتري', cancelText: 'إلغاء', detail: 'التأثير: ' + shEffectText(p) });
+            if (p.soldOut) { uiToast('هذا المنتج Sold out', 'warning'); return; }
+            var ok = await uiConfirm('تشتري «' + p.name + '» بمبلغ ' + Number(p.price).toLocaleString() + ' $؟', { title: '🛒 تأكيد الشراء', okText: 'نعم، اشتري', cancelText: 'إلغاء', detail: 'التأثير: ' + (p.effectLabel || '') });
             if (!ok) return;
             try {
                 var data = await (await fetch('/api/shop/buy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id }) })).json();
                 uiAlert(data.msg || (data.success ? 'تم الشراء' : 'تعذر الشراء'), data.success ? 'success' : 'danger');
-                if (data.success) { loadDashboard(); loadShop(); }
+                if (data.success) { loadDashboard(); }
+                loadShop();
             } catch (e) { uiAlert('تعذر الاتصال بالسيرفر', 'danger'); }
         }
         async function loadShopAdmin() {
@@ -6444,32 +6600,135 @@ app.use(async (req, res) => {
             if (!window.shAdminCache.length) { box.innerHTML = head + '<div class="card" style="text-align:center; color:#64748b;">ما فيه منتجات بعد، اضغط «إضافة منتج».</div>'; return; }
             box.innerHTML = head + '<div class="shop-grid">' + window.shAdminCache.map(function (p) { return shCardHtml(p, true); }).join('') + '</div>';
         }
+        function shCompress(file, cb) {
+            var fr = new FileReader();
+            fr.onload = function () {
+                var im = new Image();
+                im.onload = function () {
+                    var max = 520, k = Math.min(1, max / Math.max(im.width, im.height));
+                    var c = document.createElement('canvas');
+                    c.width = Math.max(1, Math.round(im.width * k));
+                    c.height = Math.max(1, Math.round(im.height * k));
+                    var cx = c.getContext('2d');
+                    cx.fillStyle = '#ffffff';
+                    cx.fillRect(0, 0, c.width, c.height);
+                    cx.drawImage(im, 0, 0, c.width, c.height);
+                    cb(c.toDataURL('image/jpeg', 0.78));
+                };
+                im.onerror = function () { cb(null); };
+                im.src = fr.result;
+            };
+            fr.onerror = function () { cb(null); };
+            fr.readAsDataURL(file);
+        }
         async function shEdit(id) {
             var p = id ? (window.shAdminCache || []).find(function (x) { return x._id === id; }) : null;
-            var f = await uiForm({
-                title: p ? '✏️ تعديل منتج' : '➕ منتج جديد',
-                okText: p ? 'حفظ التعديل' : 'إضافة المنتج',
-                fields: [
-                    { name: 'name', label: 'اسم المنتج', type: 'text', required: true, value: p ? p.name : '', placeholder: 'مثال: زيادة 15 نقطة' },
-                    { name: 'description', label: 'وصف قصير (اختياري)', type: 'text', value: p ? p.description : '' },
-                    { name: 'price', label: 'السعر ($)', type: 'number', min: 1, step: 1, required: true, value: p ? p.price : '' },
-                    { name: 'effect', label: 'تأثير المنتج', type: 'select', value: p ? p.effect : 'points', options: [
-                        { v: 'points', l: '⭐ زيادة نقاط' },
-                        { v: 'clear_notes', l: '📝 حذف الملاحظات' },
-                        { v: 'clear_warnings', l: '⚠️ حذف التحذيرات' }
-                    ] },
-                    { name: 'points', label: 'عدد النقاط', type: 'number', min: 1, step: 1, value: p && p.points ? p.points : 15, hint: 'يُستخدم فقط مع «زيادة نقاط»' },
-                    { name: 'active', label: 'الحالة', type: 'select', value: p ? String(p.active !== false) : 'true', options: [
-                        { v: 'true', l: '✅ ظاهر في المتجر' },
-                        { v: 'false', l: '🚫 مخفي' }
-                    ] }
-                ]
+            var effects = [];
+            try { effects = await (await fetch('/api/superadmin/shop/effects')).json(); } catch (e) {}
+            if (!Array.isArray(effects) || !effects.length) { uiAlert('تعذر تحميل قائمة التأثيرات', 'danger'); return; }
+            var imgData = null;
+            var s = uiShell('info', p ? '✏️ تعديل منتج' : '➕ منتج جديد');
+            function field(label) { var w = uiEl('div', 'ui-field'); w.appendChild(uiEl('label', '', label)); s.box.appendChild(w); return w; }
+            function addInput(label, type, val, ph) {
+                var w = field(label);
+                var i = document.createElement('input');
+                i.type = type;
+                if (type === 'number') i.inputMode = 'numeric';
+                if (ph) i.placeholder = ph;
+                if (val !== undefined && val !== null) i.value = val;
+                w.appendChild(i);
+                return i;
+            }
+            var wImg = field('صورة المنتج (اختياري)');
+            var prev = uiEl('div', 'shop-img');
+            prev.style.maxWidth = '240px';
+            wImg.appendChild(prev);
+            function paintPrev() {
+                var cur = imgData === null ? (p ? p.image : '') : imgData;
+                prev.innerHTML = cur ? '<img src="' + cur + '" alt="">' : '<span class="shop-img-ph">🖼️</span>';
+            }
+            var file = document.createElement('input');
+            file.type = 'file';
+            file.accept = 'image/*';
+            file.style.display = 'none';
+            var row = uiEl('div', 'ui-actions');
+            row.style.marginTop = '8px';
+            var pick = uiEl('button', 'btn btn-blue', '📷 اختيار صورة');
+            pick.type = 'button';
+            var rm = uiEl('button', 'btn ui-cancel', '🗑️ إزالة الصورة');
+            rm.type = 'button';
+            row.appendChild(pick); row.appendChild(rm);
+            wImg.appendChild(file); wImg.appendChild(row);
+            pick.onclick = function () { file.click(); };
+            rm.onclick = function () { imgData = ''; paintPrev(); };
+            file.onchange = function () {
+                var f0 = file.files && file.files[0];
+                if (!f0) return;
+                shCompress(f0, function (d) {
+                    if (!d || d.length > 380000) { err.textContent = '⚠️ تعذر استخدام هذه الصورة، جرّب صورة ثانية'; return; }
+                    err.textContent = '';
+                    imgData = d;
+                    paintPrev();
+                });
+            };
+            paintPrev();
+            var iName = addInput('اسم المنتج *', 'text', p ? p.name : '', 'مثال: باقة تنظيف الملف');
+            var iDesc = addInput('وصف قصير (اختياري)', 'text', p ? p.description : '');
+            var iPrice = addInput('السعر ($) *', 'number', p ? p.price : '');
+            var wEff = field('تأثير المنتج');
+            var sel = document.createElement('select');
+            var known = false;
+            effects.forEach(function (e) {
+                var o = document.createElement('option');
+                o.value = e.key; o.textContent = e.ic + ' ' + e.label;
+                if (p && p.effect === e.key) known = true;
+                sel.appendChild(o);
             });
-            if (!f) return;
-            f.active = f.active !== 'false';
-            if (p) f.id = p._id;
+            if (p && !known) {
+                var lo = document.createElement('option');
+                lo.value = p.effect; lo.textContent = (p.effectIc || '🎁') + ' ' + (p.effectLabel || p.effect) + ' (قديم)';
+                sel.insertBefore(lo, sel.firstChild);
+            }
+            sel.value = p ? p.effect : effects[0].key;
+            wEff.appendChild(sel);
+            csEnhance(sel);
+            var wAct = field('الحالة');
+            var act = document.createElement('select');
+            [['true', '✅ ظاهر في المتجر'], ['false', '🚫 مخفي']].forEach(function (x) {
+                var o = document.createElement('option');
+                o.value = x[0]; o.textContent = x[1];
+                act.appendChild(o);
+            });
+            act.value = p ? String(p.active !== false) : 'true';
+            wAct.appendChild(act);
+            csEnhance(act);
+            var err = uiEl('div', 'ui-err');
+            s.box.appendChild(err);
+            var actions = uiEl('div', 'ui-actions');
+            var save = uiEl('button', 'btn btn-blue', p ? 'حفظ التعديل' : 'إضافة المنتج');
+            var no = uiEl('button', 'btn ui-cancel', 'إلغاء');
+            actions.appendChild(save); actions.appendChild(no);
+            s.box.appendChild(actions);
+            no.onclick = function () { s.ov.remove(); };
+            save.onclick = async function () {
+                var name = iName.value.trim();
+                var price = Number(iPrice.value);
+                if (!name) { err.textContent = '⚠️ اسم المنتج مطلوب'; return; }
+                if (!isFinite(price) || price < 1) { err.textContent = '⚠️ السعر لازم يكون 1 أو أكثر'; return; }
+                var body = { name: name, description: iDesc.value.trim(), price: price, effect: sel.value, active: act.value !== 'false' };
+                if (p) body.id = p._id;
+                if (imgData !== null) body.image = imgData;
+                save.disabled = true;
+                try {
+                    var data = await (await fetch('/api/superadmin/shop/products', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+                    if (data.success) { s.ov.remove(); uiToast(data.msg || 'تم', 'success'); loadShopAdmin(); }
+                    else { err.textContent = '⚠️ ' + (data.msg || 'فشل الحفظ'); save.disabled = false; }
+                } catch (e) { err.textContent = '⚠️ تعذر الاتصال بالسيرفر'; save.disabled = false; }
+            };
+        }
+        async function shSold(id) {
             try {
-                var data = await (await fetch('/api/superadmin/shop/products', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(f) })).json();
+                var data = await (await fetch('/api/superadmin/shop/products/' + id + '/soldout', { method: 'POST' })).json();
                 uiToast(data.msg || (data.success ? 'تم' : 'فشل'), data.success ? 'success' : 'danger');
                 if (data.success) loadShopAdmin();
             } catch (e) { uiAlert('تعذر الاتصال بالسيرفر', 'danger'); }
