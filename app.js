@@ -336,7 +336,7 @@ const SHOP_MAX_PRODUCTS = 50;
 const SHOP_OP_NAMES = {
     clear_notes: { all: 'حذف كل الملاحظات', last: 'حذف آخر ملاحظة', last3: 'حذف آخر 3 ملاحظات' },
     clear_warnings: { all: 'حذف كل التحذيرات', last: 'حذف آخر تحذير', last3: 'حذف آخر 3 تحذيرات' },
-    clear_violations: { all: 'حذف كل المخالفات', last: 'حذف آخر مخالفة', last3: 'حذف آخر 3 مخالفات' },
+    refund_warning_points: { all: 'استرجاع نقاط كل التحذيرات', last: 'استرجاع نقاط آخر تحذير', last3: 'استرجاع نقاط آخر 3 تحذيرات' },
     clear_absences: { all: 'حذف كل الغيابات', last: 'حذف آخر غياب', last3: 'حذف آخر 3 غيابات' }
 };
 function shopOpText(o) {
@@ -353,27 +353,27 @@ const SHOP_EFFECT_LIST = (() => {
     [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 75, 100, 150, 200].forEach(n => add('pts_' + n, '⭐', [P(n)]));
     ['all', 'last', 'last3'].forEach(sc => add('notes_' + sc, '📝', [C('clear_notes', sc)]));
     ['all', 'last', 'last3'].forEach(sc => add('warn_' + sc, '⚠️', [C('clear_warnings', sc)]));
-    ['all', 'last', 'last3'].forEach(sc => add('viol_' + sc, '🚫', [C('clear_violations', sc)]));
+    ['all', 'last', 'last3'].forEach(sc => add('refund_' + sc, '↩️', [C('refund_warning_points', sc)]));
     [1, 2, 3, 5, 7, 10].forEach(n => add('leave_' + n, '🏖️', [L(n)]));
     add('abs_last', '📅', [C('clear_absences', 'last')]);
     add('abs_all', '📅', [C('clear_absences', 'all')]);
     add('pk_1', '🎁', [P(10), C('clear_warnings', 'last')]);
     add('pk_2', '🎁', [P(20), C('clear_warnings', 'all')]);
     add('pk_3', '🎁', [P(25), C('clear_notes', 'all')]);
-    add('pk_4', '🎁', [P(30), C('clear_violations', 'last')]);
+    add('pk_4', '🎁', [P(30), C('refund_warning_points', 'last')]);
     add('pk_5', '🎁', [P(50), C('clear_notes', 'all'), C('clear_warnings', 'all')]);
-    add('pk_6', '🎁', [P(75), C('clear_warnings', 'all'), C('clear_violations', 'last')]);
-    add('pk_7', '🧹', [P(100), C('clear_notes', 'all'), C('clear_warnings', 'all'), C('clear_violations', 'all')]);
+    add('pk_6', '🎁', [P(75), C('clear_warnings', 'all'), C('refund_warning_points', 'last')]);
+    add('pk_7', '🧹', [P(100), C('clear_notes', 'all'), C('clear_warnings', 'all'), C('refund_warning_points', 'all')]);
     add('pk_8', '🧹', [C('clear_notes', 'all'), C('clear_warnings', 'all')]);
-    add('pk_9', '🧹', [C('clear_warnings', 'all'), C('clear_violations', 'last')]);
-    add('pk_10', '🧹', [C('clear_notes', 'all'), C('clear_warnings', 'all'), C('clear_violations', 'all')], 'تنظيف الملف الكامل (ملاحظات + تحذيرات + مخالفات)');
+    add('pk_9', '🧹', [C('clear_warnings', 'all'), C('refund_warning_points', 'last')]);
+    add('pk_10', '🧹', [C('clear_notes', 'all'), C('clear_warnings', 'all'), C('refund_warning_points', 'all')], 'تنظيف الملف الكامل (حذف الملاحظات والتحذيرات + استرجاع نقاطها)');
     add('pk_11', '🎁', [P(15), L(1)]);
     add('pk_12', '🎁', [P(30), L(2)]);
     add('pk_13', '🎁', [P(50), L(3)]);
     add('pk_14', '🎁', [L(5), P(25)]);
     add('pk_15', '🎁', [C('clear_absences', 'all'), P(20)]);
     add('pk_16', '🎁', [C('clear_absences', 'last'), C('clear_warnings', 'last')]);
-    add('pk_17', '💎', [P(200), C('clear_notes', 'all'), C('clear_warnings', 'all'), C('clear_violations', 'all')], 'باقة VIP: 200 نقطة + تنظيف الملف الكامل');
+    add('pk_17', '💎', [P(200), C('clear_notes', 'all'), C('clear_warnings', 'all'), C('refund_warning_points', 'all')], 'باقة VIP: 200 نقطة + تنظيف الملف الكامل');
     add('pk_18', '💎', [P(150), C('clear_notes', 'all'), C('clear_warnings', 'all'), L(3)], 'باقة ذهبية: 150 نقطة + حذف الملاحظات والتحذيرات + 3 أيام إجازة');
     return list;
 })();
@@ -381,6 +381,7 @@ const SHOP_EFFECT_MAP = {};
 SHOP_EFFECT_LIST.forEach(e => { SHOP_EFFECT_MAP[e.key] = e; });
 function shopEffectOf(p) {
     if (SHOP_EFFECT_MAP[p.effect]) return SHOP_EFFECT_MAP[p.effect];
+    if (/^viol_(all|last|last3)$/.test(String(p.effect))) return SHOP_EFFECT_MAP['refund_' + String(p.effect).slice(5)] || null;
     if (p.effect === 'points') { const n = Number(p.points) || 0; return { key: 'points', ic: '⭐', ops: [{ op: 'points', n }], label: `زيادة ${n} نقطة` }; }
     if (p.effect === 'clear_notes') return { key: p.effect, ic: '📝', ops: [{ op: 'clear_notes', scope: 'all' }], label: 'حذف كل الملاحظات' };
     if (p.effect === 'clear_warnings') return { key: p.effect, ic: '⚠️', ops: [{ op: 'clear_warnings', scope: 'all' }], label: 'حذف كل التحذيرات' };
@@ -4598,7 +4599,7 @@ app.use(async (req, res) => {
             <h1>🛒 المتجر</h1>
             <div class="shop-top">
                 <div><small>رصيدك الحالي</small><div class="shop-bal" id="shop-balance">—</div></div>
-                <div style="color:#94a3b8; font-size:0.82rem; max-width:340px; line-height:1.7;">اشترِ منتجات تؤثر على ملفك في فلاش: نقاط، أيام إجازة، وتنظيف ملفك من الملاحظات والتحذيرات والمخالفات.</div>
+                <div style="color:#94a3b8; font-size:0.82rem; max-width:340px; line-height:1.7;">اشترِ منتجات تؤثر على ملفك في فلاش: نقاط، أيام إجازة، حذف الملاحظات والتحذيرات، وإزالة الغياب.</div>
             </div>
             <div id="shop-container" class="shop-grid"></div>
         </div>
