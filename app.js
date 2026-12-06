@@ -330,6 +330,25 @@ async function getMilitarySalarySettings() {
     return s;
 }
 
+const SHOP_MAX_PRODUCTS = 50;
+const SHOP_EFFECTS = { points: 'زيادة نقاط', clear_notes: 'حذف الملاحظات', clear_warnings: 'حذف التحذيرات' };
+const ShopProductSchema = new mongoose.Schema({
+    name: { type: String, required: true },
+    description: { type: String, default: '' },
+    price: { type: Number, required: true },
+    effect: { type: String, default: 'points' },
+    points: { type: Number, default: 15 },
+    active: { type: Boolean, default: true },
+    createdBy: String,
+    createdAt: { type: Date, default: Date.now }
+});
+const ShopProduct = mongoose.model("ShopProduct", ShopProductSchema);
+
+async function getFundAccount() {
+    const st = await getMilitarySalarySettings();
+    return st.fundAccount ? Account.findOne({ accountNumber: st.fundAccount }) : null;
+}
+
 // يحسب المدة بالميلي ثانية حسب الوحدة (أيام / أسابيع / أشهر)
 function periodToMs(value, unit) {
     const v = Math.max(0, parseFloat(value) || 0);
@@ -2145,12 +2164,25 @@ app.post('/api/admin/accounts/:id/balance', isBankAdmin, async (req, res) => {
         if (myRole !== 'super_admin') return res.json({ success: false, msg: "⛔ الإيداع والخصم اليدوي متاح لكبار المسؤولين فقط" });
         const { amount, type, note } = req.body;
         const amountNum = parseFloat(amount);
+        if (!isFinite(amountNum) || amountNum <= 0) return res.json({ success: false, msg: "مبلغ غير صحيح" });
+        if (type !== 'add' && type !== 'deduct') return res.json({ success: false, msg: "نوع العملية غير صحيح" });
         const acc = await Account.findById(req.params.id);
         if (!acc) return res.json({ success: false, msg: "الحساب غير موجود" });
 
-        const change = type === 'add' ? amountNum : -amountNum;
-        await Account.findByIdAndUpdate(req.params.id, { $inc: { balance: change } });
+        let fund = null;
+        if (type === 'add') {
+            fund = await getFundAccount();
+            if (!fund) return res.json({ success: false, msg: "⛔ ما تقدر تودع قبل ما يتحدد حساب التمويل (المالك يحدده من تاب رواتب العساكر) لأن كل إيداع ينسحب منه" });
+            if (String(fund._id) === String(acc._id)) fund = null;
+            else {
+                const taken = await Account.findOneAndUpdate({ _id: fund._id, balance: { $gte: amountNum } }, { $inc: { balance: -amountNum } });
+                if (!taken) return res.json({ success: false, msg: `رصيد حساب التمويل (${(fund.balance || 0).toLocaleString()} $) ما يكفي لهذا الإيداع` });
+            }
+        }
+
+        await Account.findByIdAndUpdate(req.params.id, { $inc: { balance: type === 'add' ? amountNum : -amountNum } });
         await Transaction.create({
+            fromAccount: fund ? fund.accountNumber : undefined,
             toAccount: acc.accountNumber,
             amount: amountNum,
             type: type === 'add' ? 'deposit' : 'withdraw',
@@ -2165,10 +2197,148 @@ app.post('/api/admin/accounts/:id/balance', isBankAdmin, async (req, res) => {
             type: type === 'add' ? 'success' : 'warning'
         });
 
-        await BankLog.create({ action: type === 'add' ? 'manual_deposit' : 'manual_deduct', description: `${type === 'add' ? 'إيداع' : 'خصم'} ${amountNum.toLocaleString()} $ ${type === 'add' ? 'في' : 'من'} حساب ${acc.discordTag}${note ? ` — ${note}` : ''}`, performedBy: req.user.id, performedByTag: req.user.username, targetDiscord: acc.discord, targetTag: acc.discordTag });
+        await BankLog.create({ action: type === 'add' ? 'manual_deposit' : 'manual_deduct', description: `${type === 'add' ? 'إيداع' : 'خصم'} ${amountNum.toLocaleString()} $ ${type === 'add' ? 'في' : 'من'} حساب ${acc.discordTag}${fund ? ` (انسحب من حساب التمويل ${fund.discordTag})` : ''}${note ? ` — ${note}` : ''}`, performedBy: req.user.id, performedByTag: req.user.username, targetDiscord: acc.discord, targetTag: acc.discordTag });
 
         bumpActivity();
-        res.json({ success: true });
+        res.json({ success: true, msg: type === 'add' ? (fund ? `تم الإيداع وانسحب المبلغ من حساب التمويل (${fund.discordTag})` : 'تم الإيداع') : 'تم الخصم' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+app.post('/api/superadmin/accounts/reset', isBankSuperAdmin, async (req, res) => {
+    try {
+        const hid = await hiddenOwnerUids(req.user.id);
+        const filter = {};
+        if (hid.length) filter.discord = { $nin: hid };
+        const mode = req.body.mode;
+        if (mode === 'selected') {
+            const ids = (Array.isArray(req.body.ids) ? req.body.ids : []).map(String).filter(x => mongoose.Types.ObjectId.isValid(x));
+            if (!ids.length) return res.json({ success: false, msg: "ما اخترت أي حساب" });
+            filter._id = { $in: ids };
+        } else if (mode !== 'all') {
+            return res.json({ success: false, msg: "نوع التصفير غير معروف" });
+        }
+        const accs = await Account.find(filter, { discord: 1, discordTag: 1, accountNumber: 1, balance: 1, savingsBalance: 1 }).lean();
+        if (!accs.length) return res.json({ success: false, msg: "ما فيه حسابات للتصفير" });
+        await Account.updateMany({ _id: { $in: accs.map(a => a._id) } }, { $set: { balance: 0, savingsBalance: 0 } });
+        const withMoney = accs.filter(a => (a.balance || 0) !== 0 || (a.savingsBalance || 0) !== 0);
+        if (withMoney.length) {
+            await Transaction.insertMany(withMoney.map(a => ({
+                fromDiscord: a.discord,
+                fromAccount: a.accountNumber,
+                amount: (a.balance || 0) + (a.savingsBalance || 0),
+                type: 'withdraw',
+                note: 'تصفير الرصيد والتوفير من الإدارة'
+            })));
+        }
+        await Notification.insertMany(accs.map(a => ({ discord: a.discord, message: '🧹 تم تصفير رصيدك وحساب التوفير من الإدارة.', type: 'warning' })));
+        await BankLog.create({
+            action: 'balance_reset',
+            description: mode === 'all' ? `تصفير رصيد وتوفير كل الحسابات (${accs.length} حساب)` : `تصفير رصيد وتوفير ${accs.length === 1 ? accs[0].discordTag : accs.length + ' حساب'}`,
+            performedBy: req.user.id,
+            performedByTag: req.user.username,
+            targetDiscord: accs.length === 1 ? accs[0].discord : undefined,
+            targetTag: accs.length === 1 ? accs[0].discordTag : undefined,
+            meta: { mode, count: accs.length, accounts: accs.slice(0, 60).map(a => a.discordTag) }
+        });
+        bumpActivity();
+        res.json({ success: true, count: accs.length, msg: `تم تصفير الرصيد والتوفير لـ ${accs.length} حساب` });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+app.get('/api/shop/products', checkMaintenance, async (req, res) => {
+    if (!req.isAuthenticated()) return res.json([]);
+    try { res.json(await ShopProduct.find({ active: true }).sort({ price: 1, createdAt: 1 }).lean()); } catch (e) { res.json([]); }
+});
+
+app.get('/api/superadmin/shop/products', isBankSuperAdmin, async (req, res) => {
+    try { res.json(await ShopProduct.find().sort({ createdAt: 1 }).lean()); } catch (e) { res.json([]); }
+});
+
+app.post('/api/superadmin/shop/products', isBankSuperAdmin, async (req, res) => {
+    try {
+        const name = String(req.body.name || '').trim().slice(0, 60);
+        const description = String(req.body.description || '').trim().slice(0, 200);
+        const price = Math.floor(Number(req.body.price));
+        const effect = String(req.body.effect || '');
+        const points = Math.floor(Number(req.body.points));
+        if (!name) return res.json({ success: false, msg: "اسم المنتج مطلوب" });
+        if (!(price >= 1) || price > 1000000000) return res.json({ success: false, msg: "السعر غير صحيح" });
+        if (!SHOP_EFFECTS[effect]) return res.json({ success: false, msg: "تأثير المنتج غير معروف" });
+        if (effect === 'points' && !(points >= 1 && points <= 1000)) return res.json({ success: false, msg: "عدد النقاط لازم يكون بين 1 و 1000" });
+        const data = { name, description, price, effect, points: effect === 'points' ? points : 0, active: !(req.body.active === false || req.body.active === 'false') };
+        let p;
+        if (req.body.id) {
+            if (!mongoose.Types.ObjectId.isValid(String(req.body.id))) return res.json({ success: false, msg: "منتج غير موجود" });
+            p = await ShopProduct.findByIdAndUpdate(String(req.body.id), data, { new: true });
+            if (!p) return res.json({ success: false, msg: "المنتج غير موجود" });
+        } else {
+            if ((await ShopProduct.countDocuments()) >= SHOP_MAX_PRODUCTS) return res.json({ success: false, msg: `وصلت الحد الأقصى (${SHOP_MAX_PRODUCTS} منتج). احذف منتج قبل ما تضيف` });
+            p = await ShopProduct.create(Object.assign({}, data, { createdBy: req.user.id }));
+        }
+        await BankLog.create({ action: req.body.id ? 'shop_edit' : 'shop_add', description: `${req.body.id ? 'تعديل' : 'إضافة'} منتج في المتجر: ${p.name} — ${p.price.toLocaleString()} $ (${SHOP_EFFECTS[p.effect]}${p.effect === 'points' ? ' ' + p.points : ''})`, performedBy: req.user.id, performedByTag: req.user.username });
+        bumpActivity();
+        res.json({ success: true, msg: req.body.id ? 'تم حفظ التعديل' : 'تمت إضافة المنتج' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+app.delete('/api/superadmin/shop/products/:id', isBankSuperAdmin, async (req, res) => {
+    try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.json({ success: false, msg: "المنتج غير موجود" });
+        const p = await ShopProduct.findByIdAndDelete(req.params.id);
+        if (!p) return res.json({ success: false, msg: "المنتج غير موجود" });
+        await BankLog.create({ action: 'shop_delete', description: `حذف منتج من المتجر: ${p.name}`, performedBy: req.user.id, performedByTag: req.user.username });
+        bumpActivity();
+        res.json({ success: true, msg: 'تم حذف المنتج' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
+    if (!req.isAuthenticated()) return res.json({ success: false, msg: "يجب تسجيل الدخول" });
+    try {
+        if (!INTERNAL_API_KEY) return res.json({ success: false, msg: "الربط مع فلاش غير مفعّل حالياً" });
+        const id = String(req.body.id || '');
+        if (!mongoose.Types.ObjectId.isValid(id)) return res.json({ success: false, msg: "المنتج غير موجود" });
+        const p = await ShopProduct.findById(id);
+        if (!p || !p.active) return res.json({ success: false, msg: "المنتج غير متوفر" });
+        const acc = await Account.findOne({ discord: req.user.id });
+        if (!acc) return res.json({ success: false, msg: "ليس لديك حساب" });
+        if (acc.isFrozen) return res.json({ success: false, msg: "حسابك مجمد، تواصل مع إدارة البنك" });
+        if (await getLoanSuspension(req.user.id)) return res.json({ success: false, msg: "🚫 خدماتك موقوفة بسبب قرض منتهي لم يُسدَّد. سدّد القرض أولاً." });
+
+        const taken = await Account.findOneAndUpdate({ _id: acc._id, isFrozen: false, balance: { $gte: p.price } }, { $inc: { balance: -p.price } });
+        if (!taken) return res.json({ success: false, msg: `رصيدك غير كافٍ (السعر ${p.price.toLocaleString()} $)` });
+
+        let applied = null;
+        try {
+            const r = await fetch(FLASH_API + '/api/bank/shop-apply', {
+                method: 'POST',
+                headers: internalHeaders(),
+                body: JSON.stringify({ uid: String(req.user.id), effect: p.effect, points: p.points, product: p.name }),
+                signal: AbortSignal.timeout(25000)
+            });
+            const txt = await r.text();
+            try { applied = JSON.parse(txt); } catch (e) { applied = null; }
+            if (!applied || !applied.success) throw new Error((applied && applied.msg) || 'فلاش ما قدر ينفذ المنتج، تأكد إن فلاش محدّث');
+        } catch (e) {
+            await Account.findByIdAndUpdate(acc._id, { $inc: { balance: p.price } });
+            return res.json({ success: false, msg: `ما تم الشراء ورجعنا لك المبلغ كامل. السبب: ${e.message}` });
+        }
+
+        const fund = await getFundAccount();
+        const toFund = fund && String(fund._id) !== String(acc._id) ? fund : null;
+        if (toFund) await Account.findByIdAndUpdate(toFund._id, { $inc: { balance: p.price } });
+        await Transaction.create({
+            fromDiscord: acc.discord,
+            fromAccount: acc.accountNumber,
+            toAccount: toFund ? toFund.accountNumber : undefined,
+            amount: p.price,
+            type: 'shop_purchase',
+            note: `شراء من المتجر: ${p.name}`
+        });
+        await Notification.create({ discord: acc.discord, message: `🛒 تم شراء «${p.name}» بمبلغ ${p.price.toLocaleString()} $. ${applied.msg || ''}`.trim(), type: 'success' });
+        await BankLog.create({ action: 'shop_purchase', description: `شراء «${p.name}» بمبلغ ${p.price.toLocaleString()} $ (${SHOP_EFFECTS[p.effect]}${p.effect === 'points' ? ' ' + p.points : ''})`, performedBy: acc.discord, performedByTag: acc.discordTag });
+        bumpActivity();
+        res.json({ success: true, msg: `تم شراء «${p.name}» بنجاح. ${applied.msg || ''}`.trim(), newBalance: taken.balance - p.price });
     } catch (e) { res.json({ success: false, msg: e.message }); }
 });
 
@@ -3889,6 +4059,51 @@ app.use(async (req, res) => {
 
         .admin-fab { position: fixed; bottom: 25px; right: 25px; background: linear-gradient(135deg, #1d4ed8, #3b82f6); color: white; padding: 14px 24px; border-radius: 50px; font-weight: bold; font-family: inherit; cursor: pointer; box-shadow: 0 4px 20px rgba(0,0,0,0.4); display: none; z-index: 999; border: 2px solid rgba(255,255,255,0.2); transition: 0.3s; }
         .admin-fab:hover { transform: scale(1.05); }
+        .reset-all-btn { width: 100%; display: flex; align-items: center; gap: 14px; text-align: right; cursor: pointer; font-family: inherit; color: #fff; border: 1px solid rgba(248,113,113,0.6); border-radius: 16px; padding: 14px 18px; margin-bottom: 14px; background: linear-gradient(135deg, #7f1d1d 0%, #b91c1c 55%, #ef4444 100%); box-shadow: 0 8px 24px rgba(239,68,68,0.28); transition: transform 0.2s, box-shadow 0.2s; }
+        .reset-all-btn:hover { transform: translateY(-2px); box-shadow: 0 12px 30px rgba(239,68,68,0.4); }
+        .reset-all-btn .ra-ic { font-size: 1.8rem; width: 50px; height: 50px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.25); border-radius: 14px; }
+        .reset-all-btn b { display: block; font-size: 1.05rem; }
+        .reset-all-btn small { display: block; opacity: 0.85; font-size: 0.78rem; margin-top: 2px; }
+        .rs-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+        .rs-choice { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 16px 8px; border-radius: 14px; cursor: pointer; font-family: inherit; color: #fff; border: 1px solid rgba(255,255,255,0.15); transition: transform 0.2s, box-shadow 0.2s; }
+        .rs-choice:hover { transform: translateY(-2px); }
+        .rs-choice span { font-size: 1.9rem; }
+        .rs-choice b { font-size: 1rem; }
+        .rs-choice small { font-size: 0.74rem; opacity: 0.85; }
+        .rs-all { background: linear-gradient(135deg, #991b1b, #ef4444); box-shadow: 0 6px 18px rgba(239,68,68,0.3); }
+        .rs-sel { background: linear-gradient(135deg, #1d4ed8, #3b82f6); box-shadow: 0 6px 18px rgba(59,130,246,0.3); }
+        .rs-tools { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+        .rs-count { font-size: 0.82rem; color: #fca5a5; font-weight: 700; }
+        .rs-link { background: none; border: none; color: #60a5fa; cursor: pointer; font-family: inherit; font-size: 0.8rem; padding: 2px 4px; }
+        .rs-list { margin-top: 8px; max-height: 42vh; overflow-y: auto; border: 1px solid rgba(59,130,246,0.2); border-radius: 12px; padding: 6px; background: rgba(255,255,255,0.02); }
+        .rs-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; cursor: pointer; border: 1px solid transparent; }
+        .rs-row:hover { background: rgba(59,130,246,0.1); }
+        .rs-row.on { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.5); }
+        .rs-row input { width: auto; margin: 0; flex-shrink: 0; }
+        .rs-info b { display: block; font-size: 0.88rem; }
+        .rs-info small { color: #94a3b8; font-size: 0.74rem; }
+        .rs-empty { text-align: center; color: #64748b; padding: 18px; font-size: 0.85rem; }
+        .shop-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; background: linear-gradient(135deg, rgba(234,179,8,0.14), rgba(59,130,246,0.1)); border: 1px solid rgba(234,179,8,0.35); border-radius: 18px; padding: 1.1rem 1.3rem; margin-bottom: 1.2rem; }
+        .shop-top small { display: block; color: #94a3b8; font-size: 0.78rem; }
+        .shop-bal { font-size: 1.5rem; font-weight: 800; color: #fde047; }
+        .shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
+        .shop-card { position: relative; display: flex; flex-direction: column; gap: 10px; background: linear-gradient(160deg, #0b1d38, #07162b); border: 1px solid rgba(59,130,246,0.28); border-radius: 18px; padding: 1.1rem; overflow: hidden; transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s; }
+        .shop-card::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 4px; background: var(--sc, #3b82f6); }
+        .shop-card:hover { transform: translateY(-4px); border-color: var(--sc, #3b82f6); box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
+        .shop-card.off { opacity: 0.55; }
+        .shop-ic { width: 54px; height: 54px; border-radius: 16px; display: flex; align-items: center; justify-content: center; font-size: 1.7rem; background: rgba(255,255,255,0.06); border: 1px solid var(--sc, #3b82f6); }
+        .shop-name { font-weight: 800; font-size: 1.02rem; color: #f1f5f9; word-break: break-word; }
+        .shop-desc { color: #94a3b8; font-size: 0.8rem; line-height: 1.6; word-break: break-word; }
+        .shop-badge { align-self: flex-start; font-size: 0.74rem; font-weight: 700; padding: 3px 10px; border-radius: 20px; background: rgba(255,255,255,0.06); color: var(--sc, #60a5fa); border: 1px solid var(--sc, #3b82f6); }
+        .shop-foot { display: flex; justify-content: space-between; align-items: center; margin-top: auto; gap: 8px; flex-wrap: wrap; }
+        .shop-price { font-weight: 800; color: #fde047; font-size: 1.05rem; }
+        .sh-e-pts { --sc: #eab308; }
+        .sh-e-note { --sc: #38bdf8; }
+        .sh-e-warn { --sc: #f97316; }
+        .sh-adm-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+        .sh-adm-head small { display: block; color: #94a3b8; font-size: 0.78rem; margin-top: 2px; }
+        .sh-adm-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
 
         .frozen-badge { background: rgba(239,68,68,0.2); color: #fca5a5; border: 1px solid #ef4444; padding: 3px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: bold; }
         
@@ -4108,6 +4323,7 @@ app.use(async (req, res) => {
                 <li><button onclick="goPage('history')" id="nav-history">📜 كشف حساب</button></li>
                 <li><button onclick="goPage('notifications')" id="nav-notifications">🔔 <span id="notif-count"></span>إشعارات</button></li>
                 <li><button onclick="goPage('cards')" id="nav-cards">💳 بطاقاتي</button></li>
+                <li><button onclick="goPage('shop')" id="nav-shop">🛒 المتجر</button></li>
                 <li><button onclick="openSupportModal()" id="nav-support">🎧 خدمة العملاء</button></li>
             </ul>
             <div id="auth-section"></div>
@@ -4123,6 +4339,7 @@ app.use(async (req, res) => {
             <button onclick="mobileGoPage('history')" id="mnav-history">📜 كشف حساب</button>
             <button onclick="mobileGoPage('notifications')" id="mnav-notifications">🔔 <span id="mnav-notif-count"></span>إشعارات</button>
             <button onclick="mobileGoPage('cards')" id="mnav-cards">💳 بطاقاتي</button>
+            <button onclick="mobileGoPage('shop')" id="mnav-shop">🛒 المتجر</button>
             <button onclick="openSupportModal(); closeMobileMenu()">🎧 خدمة العملاء</button>
         </div>
 
@@ -4241,6 +4458,15 @@ app.use(async (req, res) => {
             </div>
         </div>
 
+        <div id="page-shop" class="page">
+            <h1>🛒 المتجر</h1>
+            <div class="shop-top">
+                <div><small>رصيدك الحالي</small><div class="shop-bal" id="shop-balance">—</div></div>
+                <div style="color:#94a3b8; font-size:0.82rem; max-width:340px; line-height:1.7;">اشترِ منتجات تؤثر على ملفك في فلاش: زيادة نقاط، حذف الملاحظات، حذف التحذيرات.</div>
+            </div>
+            <div id="shop-container" class="shop-grid"></div>
+        </div>
+
         <button id="admin-fab-btn" class="admin-fab" onclick="openAdminPanel()">⚙️ إدارة البنك</button>
     </div>
 
@@ -4301,6 +4527,7 @@ app.use(async (req, res) => {
                 <button id="atab-locks" class="tab-btn" onclick="switchAdminTab('locks')">🔒 إيقاف الميزات</button>
                 <button id="atab-settings" class="tab-btn" style="display:none;" onclick="switchAdminTab('settings')">👑 إعدادات كبار المسؤولين</button>
                 <button id="atab-military-salary" class="tab-btn" style="display:none;" onclick="switchAdminTab('military-salary')">🎖️ رواتب العساكر</button>
+                <button id="atab-shop" class="tab-btn" style="display:none;" onclick="switchAdminTab('shop')">🛒 المتجر</button>
                 <button id="atab-bank-log" class="tab-btn" style="display:none;" onclick="switchAdminTab('bank-log')">📜 سجل البنك</button>
             </div>
             
@@ -4351,6 +4578,10 @@ app.use(async (req, res) => {
                     <div id="hire-msg" style="margin-top:8px;"></div>
                 </div>
                 <div id="staff-list-container">جاري التحميل...</div>
+            </div>
+
+            <div id="atab-shop-section" style="display:none;">
+                <div id="admin-shop-container">جاري التحميل...</div>
             </div>
 
             <div id="atab-bank-log-section" style="display:none;">
@@ -4946,8 +5177,8 @@ app.use(async (req, res) => {
 
         // ═══════════ تحديث الصلاحيات لحظياً (بدون ريفرش) ═══════════
         const BK_STAFF_ROLES = ['staff','management','admin','super_admin'];
-        const BK_TABS_ALL = ['stats','accounts','loans','cards','support','staff','locks','card-control','profile','settings','military-salary','bank-log'];
-        const BK_TABS_EXTRA = ['card-control','profile','settings','military-salary','bank-log'];
+        const BK_TABS_ALL = ['stats','accounts','loans','cards','support','staff','locks','card-control','profile','settings','military-salary','shop','bank-log'];
+        const BK_TABS_EXTRA = ['card-control','profile','settings','military-salary','shop','bank-log'];
         const BK_TABS_BY_ROLE = {
             staff: ['loans','cards','support'],
             management: ['accounts','loans','cards','support'],
@@ -5157,7 +5388,7 @@ app.use(async (req, res) => {
                 container.innerHTML = '<div class="card" style="text-align:center; color:#64748b;">لا توجد معاملات بعد.</div>';
                 return;
             }
-            const typeLabel = { transfer: 'تحويل', deposit: 'إيداع', withdraw: 'سحب', loan_receive: 'قرض', loan_pay: 'سداد قرض', savings_deposit: 'إيداع توفير', savings_withdraw: 'سحب توفير', interest: 'فائدة توفير' };
+            const typeLabel = { transfer: 'تحويل', deposit: 'إيداع', withdraw: 'سحب', loan_receive: 'قرض', loan_pay: 'سداد قرض', savings_deposit: 'إيداع توفير', savings_withdraw: 'سحب توفير', interest: 'فائدة توفير', shop_purchase: 'شراء من المتجر' };
             container.innerHTML = txs.map(tx => {
                 const isIn = tx.toAccount === currentAccount?.accountNumber && tx.type !== 'savings_deposit' && tx.type !== 'loan_pay';
                 const cls = tx.type === 'savings_deposit' || tx.type === 'savings_withdraw' ? 'tx-neutral' : (isIn ? 'tx-in' : 'tx-out');
@@ -5217,7 +5448,7 @@ app.use(async (req, res) => {
         }
 
         function switchAdminTab(tab) {
-            ['stats','accounts','loans','cards','support','tickets-log','staff','locks','settings','card-control','bank-log','military-salary'].forEach(t => {
+            ['stats','accounts','loans','cards','support','tickets-log','staff','locks','settings','card-control','bank-log','military-salary','shop'].forEach(t => {
                 const btn = document.getElementById(\`atab-\${t}\`);
                 const sec = document.getElementById(\`atab-\${t}-section\`);
                 if(btn) btn.classList.remove('active');
@@ -5239,6 +5470,7 @@ app.use(async (req, res) => {
             if(tab === 'card-control') loadCardControlPanel();
             if(tab === 'bank-log') loadBankLog();
             if(tab === 'military-salary') loadMilitarySalaryPanel();
+            if(tab === 'shop') loadShopAdmin();
         }
 
         async function loadAdminStats() {
@@ -5320,12 +5552,15 @@ app.use(async (req, res) => {
         async function loadAdminAccounts() {
             const res = await fetch('/api/admin/accounts');
             const accounts = await res.json();
+            window.bkAccCache = Array.isArray(accounts) ? accounts : [];
             const container = document.getElementById('admin-accounts-container');
+            const resetBanner = currentRole === 'super_admin' ? '<button class="reset-all-btn" onclick="openResetAll()"><span class="ra-ic">🧹</span><span><b>تصفير الحسابات كلها</b><small>تصفير الرصيد والتوفير للكل أو لأشخاص محددين</small></span></button>' : '';
             if(accounts.length === 0) { container.innerHTML = '<p style="color:#64748b; text-align:center; padding:20px;">لا توجد حسابات.</p>'; return; }
-            container.innerHTML = accounts.map(acc => {
+            container.innerHTML = resetBanner + accounts.map(acc => {
                 const deleteButton = currentRole === 'super_admin' 
                     ? \`<button class="btn btn-red" style="padding:4px 10px; font-size:0.78rem; background:#dc2626;" onclick="deleteAccountEntirely('\${acc._id}', '\${acc.discordTag}')">🗑️ حذف كامل</button>\` 
                     : '';
+                const resetButton = currentRole === 'super_admin' ? '<button class="btn" style="padding:4px 10px; font-size:0.78rem; background:#b45309;" data-id="' + acc._id + '" onclick="resetOneBalance(this.dataset.id)">🧽 تصفير الرصيد</button>' : '';
                 // الإداري (management) ما يجيه زر حظر الدعم
                 const supportBanButton = currentRole === 'management' ? '' : \`<button class="btn \${acc.supportBanned ? 'btn-green' : 'btn-red'}" style="padding:4px 10px; font-size:0.78rem;" onclick="toggleSupportBan('\${acc._id}', '\${acc.supportBanned}')">\${acc.supportBanned ? '✅ رفع حظر الدعم' : '🚫 حظر من الدعم'}</button>\`;
 
@@ -5345,6 +5580,7 @@ app.use(async (req, res) => {
                             <button class="btn btn-red" style="padding:4px 10px; font-size:0.78rem;" onclick="manualBalance('\${acc._id}', 'deduct')">- خصم</button>
                             <button class="btn" style="padding:4px 10px; font-size:0.78rem; background:#7c3aed;" onclick="setCardLimit('\${acc._id}', \${acc.cardLimit})">💳 حد البطاقات</button>
                             <button class="btn" style="padding:4px 10px; font-size:0.78rem; background:#0891b2;" onclick="sendAccountNotif('\${acc._id}')">📢 إشعار</button>
+                            \${resetButton}
                             \${supportBanButton}
                             \${deleteButton}
                         </div>
@@ -5439,7 +5675,7 @@ app.use(async (req, res) => {
                 body: JSON.stringify({ amount, type, note })
             });
             const data = await res.json();
-            uiAlert(data.success ? '✅ تمت العملية' : '❌ فشل: ' + (data.msg || ''));
+            uiAlert(data.success ? '✅ ' + (data.msg || 'تمت العملية') : '❌ فشل: ' + (data.msg || ''));
             if(data.success) loadAdminAccounts();
         }
 
@@ -5551,6 +5787,7 @@ app.use(async (req, res) => {
             if(p === 'savings') loadDashboard();
             if(p === 'loans') loadLoanInfo();
             if(p === 'cards') loadMyCards();
+            if(p === 'shop') loadShop();
         }
 
         function showMsg(id, msg, type) {
@@ -6145,6 +6382,219 @@ app.use(async (req, res) => {
 
 
 
+
+
+        function shEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+        var SH_EFX = {
+            points: { ic: '⭐', label: 'زيادة نقاط', cls: 'sh-e-pts' },
+            clear_notes: { ic: '📝', label: 'حذف الملاحظات', cls: 'sh-e-note' },
+            clear_warnings: { ic: '⚠️', label: 'حذف التحذيرات', cls: 'sh-e-warn' }
+        };
+        function shEffectText(p) {
+            if (p.effect === 'points') return 'زيادة ' + p.points + ' نقطة';
+            return SH_EFX[p.effect] ? SH_EFX[p.effect].label : String(p.effect);
+        }
+        function shCardHtml(p, admin) {
+            var fx = SH_EFX[p.effect] || { ic: '🎁', label: p.effect, cls: '' };
+            var badge = p.effect === 'points' ? ('⭐ +' + p.points + ' نقطة') : (fx.ic + ' ' + fx.label);
+            var foot = admin
+                ? '<div class="sh-adm-actions"><button class="btn btn-blue" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shEdit(this.dataset.id)">✏️ تعديل</button><button class="btn btn-red" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shDelete(this.dataset.id)">🗑️ حذف</button></div>'
+                : '<button class="btn btn-green" style="padding:6px 16px;" data-id="' + p._id + '" onclick="shBuy(this.dataset.id)">🛒 شراء</button>';
+            return '<div class="shop-card ' + fx.cls + (p.active === false ? ' off' : '') + '">'
+                + '<div class="shop-ic">' + fx.ic + '</div>'
+                + '<div class="shop-name">' + shEsc(p.name) + (p.active === false ? ' <small style="color:#f87171;">(مخفي)</small>' : '') + '</div>'
+                + (p.description ? '<div class="shop-desc">' + shEsc(p.description) + '</div>' : '')
+                + '<div class="shop-badge">' + shEsc(badge) + '</div>'
+                + '<div class="shop-foot"><div class="shop-price">' + Number(p.price).toLocaleString() + ' $</div>' + foot + '</div>'
+                + '</div>';
+        }
+        async function loadShop() {
+            var box = document.getElementById('shop-container');
+            if (!box) return;
+            try {
+                var acc = await (await fetch('/api/account')).json();
+                var bal = document.getElementById('shop-balance');
+                if (bal && acc) bal.textContent = Number(acc.balance || 0).toLocaleString() + ' $';
+                var list = await (await fetch('/api/shop/products')).json();
+                window.shCache = Array.isArray(list) ? list : [];
+                if (!window.shCache.length) { box.innerHTML = '<div class="card" style="text-align:center; color:#64748b; grid-column:1/-1;">المتجر فاضي حالياً، ترقّب منتجات جديدة 🛒</div>'; return; }
+                box.innerHTML = window.shCache.map(function (p) { return shCardHtml(p, false); }).join('');
+            } catch (e) {
+                box.innerHTML = '<div class="card" style="text-align:center; color:#fca5a5; grid-column:1/-1;">تعذر تحميل المتجر، حدّث الصفحة</div>';
+            }
+        }
+        async function shBuy(id) {
+            var p = (window.shCache || []).find(function (x) { return x._id === id; });
+            if (!p) return;
+            var ok = await uiConfirm('تشتري «' + p.name + '» بمبلغ ' + Number(p.price).toLocaleString() + ' $؟', { title: '🛒 تأكيد الشراء', okText: 'نعم، اشتري', cancelText: 'إلغاء', detail: 'التأثير: ' + shEffectText(p) });
+            if (!ok) return;
+            try {
+                var data = await (await fetch('/api/shop/buy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id }) })).json();
+                uiAlert(data.msg || (data.success ? 'تم الشراء' : 'تعذر الشراء'), data.success ? 'success' : 'danger');
+                if (data.success) { loadDashboard(); loadShop(); }
+            } catch (e) { uiAlert('تعذر الاتصال بالسيرفر', 'danger'); }
+        }
+        async function loadShopAdmin() {
+            var box = document.getElementById('admin-shop-container');
+            if (!box) return;
+            var list = [];
+            try { list = await (await fetch('/api/superadmin/shop/products')).json(); } catch (e) {}
+            window.shAdminCache = Array.isArray(list) ? list : [];
+            var head = '<div class="sh-adm-head"><div><b>🛒 منتجات المتجر</b><small>' + window.shAdminCache.length + ' / 50 منتج</small></div><button class="btn btn-green" onclick="shEdit()">➕ إضافة منتج</button></div>';
+            if (!window.shAdminCache.length) { box.innerHTML = head + '<div class="card" style="text-align:center; color:#64748b;">ما فيه منتجات بعد، اضغط «إضافة منتج».</div>'; return; }
+            box.innerHTML = head + '<div class="shop-grid">' + window.shAdminCache.map(function (p) { return shCardHtml(p, true); }).join('') + '</div>';
+        }
+        async function shEdit(id) {
+            var p = id ? (window.shAdminCache || []).find(function (x) { return x._id === id; }) : null;
+            var f = await uiForm({
+                title: p ? '✏️ تعديل منتج' : '➕ منتج جديد',
+                okText: p ? 'حفظ التعديل' : 'إضافة المنتج',
+                fields: [
+                    { name: 'name', label: 'اسم المنتج', type: 'text', required: true, value: p ? p.name : '', placeholder: 'مثال: زيادة 15 نقطة' },
+                    { name: 'description', label: 'وصف قصير (اختياري)', type: 'text', value: p ? p.description : '' },
+                    { name: 'price', label: 'السعر ($)', type: 'number', min: 1, step: 1, required: true, value: p ? p.price : '' },
+                    { name: 'effect', label: 'تأثير المنتج', type: 'select', value: p ? p.effect : 'points', options: [
+                        { v: 'points', l: '⭐ زيادة نقاط' },
+                        { v: 'clear_notes', l: '📝 حذف الملاحظات' },
+                        { v: 'clear_warnings', l: '⚠️ حذف التحذيرات' }
+                    ] },
+                    { name: 'points', label: 'عدد النقاط', type: 'number', min: 1, step: 1, value: p && p.points ? p.points : 15, hint: 'يُستخدم فقط مع «زيادة نقاط»' },
+                    { name: 'active', label: 'الحالة', type: 'select', value: p ? String(p.active !== false) : 'true', options: [
+                        { v: 'true', l: '✅ ظاهر في المتجر' },
+                        { v: 'false', l: '🚫 مخفي' }
+                    ] }
+                ]
+            });
+            if (!f) return;
+            f.active = f.active !== 'false';
+            if (p) f.id = p._id;
+            try {
+                var data = await (await fetch('/api/superadmin/shop/products', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(f) })).json();
+                uiToast(data.msg || (data.success ? 'تم' : 'فشل'), data.success ? 'success' : 'danger');
+                if (data.success) loadShopAdmin();
+            } catch (e) { uiAlert('تعذر الاتصال بالسيرفر', 'danger'); }
+        }
+        async function shDelete(id) {
+            var p = (window.shAdminCache || []).find(function (x) { return x._id === id; });
+            if (!p) return;
+            if (!(await uiConfirm('تحذف المنتج «' + p.name + '» نهائياً؟', { title: '🗑️ حذف منتج', danger: true, okText: 'نعم، احذفه' }))) return;
+            try {
+                var data = await (await fetch('/api/superadmin/shop/products/' + id, { method: 'DELETE' })).json();
+                uiToast(data.msg || (data.success ? 'تم الحذف' : 'فشل'), data.success ? 'success' : 'danger');
+                if (data.success) loadShopAdmin();
+            } catch (e) { uiAlert('تعذر الاتصال بالسيرفر', 'danger'); }
+        }
+
+        async function shReset(body) {
+            try {
+                var data = await (await fetch('/api/superadmin/accounts/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+                uiAlert(data.msg || (data.success ? 'تم التصفير' : 'فشل التصفير'), data.success ? 'success' : 'danger');
+                if (data.success) loadAdminAccounts();
+            } catch (e) { uiAlert('تعذر الاتصال بالسيرفر', 'danger'); }
+        }
+        async function resetOneBalance(id) {
+            var a = (window.bkAccCache || []).find(function (x) { return x._id === id; });
+            if (!a) return;
+            var NL = String.fromCharCode(10);
+            var ok = await uiConfirm('تصفير الرصيد وحساب التوفير لـ ' + a.discordTag + '؟', {
+                title: '🧽 تصفير الرصيد', danger: true, okText: 'نعم، صفّر',
+                detail: 'الرصيد الحالي: ' + Number(a.balance || 0).toLocaleString() + ' $' + NL + 'التوفير: ' + Number(a.savingsBalance || 0).toLocaleString() + ' $'
+            });
+            if (ok) shReset({ mode: 'selected', ids: [id] });
+        }
+        function openResetAll() {
+            var s = uiShell('danger', '🧹 تصفير الحسابات');
+            s.box.appendChild(uiEl('div', 'ui-msg', 'يتصفّر الرصيد وحساب التوفير. اختر النطاق:'));
+            var row = uiEl('div', 'rs-choices');
+            var bAll = uiEl('button', 'rs-choice rs-all');
+            bAll.type = 'button';
+            bAll.innerHTML = '<span>🌐</span><b>الكل</b><small>كل حسابات البنك</small>';
+            var bSel = uiEl('button', 'rs-choice rs-sel');
+            bSel.type = 'button';
+            bSel.innerHTML = '<span>🎯</span><b>تصفير محدد</b><small>تختار الأشخاص</small>';
+            row.appendChild(bAll); row.appendChild(bSel);
+            s.box.appendChild(row);
+            var actions = uiEl('div', 'ui-actions');
+            var no = uiEl('button', 'btn ui-cancel', 'إلغاء');
+            actions.appendChild(no);
+            s.box.appendChild(actions);
+            function close() { s.ov.remove(); }
+            no.onclick = close;
+            s.ov.addEventListener('mousedown', function (e) { if (e.target === s.ov) close(); });
+            bAll.onclick = async function () {
+                close();
+                var n = (window.bkAccCache || []).length;
+                var ok = await uiConfirm('تصفير الرصيد والتوفير لكل الحسابات (' + n + ' حساب)؟', { title: '⚠️ تصفير الكل', danger: true, okText: 'نعم، صفّر الكل', detail: 'ما يمكن التراجع عنه. يشمل حساب التمويل لو كان ضمن الحسابات.' });
+                if (ok) shReset({ mode: 'all' });
+            };
+            bSel.onclick = function () { close(); openResetPicker(); };
+        }
+        function openResetPicker() {
+            var all = window.bkAccCache || [];
+            var chosen = {};
+            var s = uiShell('danger', '🎯 تصفير محدد');
+            s.box.style.maxWidth = '460px';
+            s.box.appendChild(uiEl('div', 'ui-msg', 'اختر الأشخاص اللي تبي تصفّر رصيدهم وتوفيرهم:'));
+            var search = document.createElement('input');
+            search.placeholder = '🔍 ابحث بالاسم أو رقم الحساب';
+            search.style.marginTop = '10px';
+            s.box.appendChild(search);
+            var tools = uiEl('div', 'rs-tools');
+            var cnt = uiEl('span', 'rs-count', 'المحدد: 0');
+            var tl = uiEl('div');
+            var selShown = uiEl('button', 'rs-link', 'تحديد الظاهر');
+            selShown.type = 'button';
+            var clr = uiEl('button', 'rs-link', 'إلغاء التحديد');
+            clr.type = 'button';
+            tl.appendChild(selShown); tl.appendChild(clr);
+            tools.appendChild(cnt); tools.appendChild(tl);
+            s.box.appendChild(tools);
+            var list = uiEl('div', 'rs-list');
+            s.box.appendChild(list);
+            var actions = uiEl('div', 'ui-actions');
+            var go = uiEl('button', 'btn btn-red', '🧹 تصفير المحدد');
+            var no = uiEl('button', 'btn ui-cancel', 'إلغاء');
+            actions.appendChild(go); actions.appendChild(no);
+            s.box.appendChild(actions);
+            var shown = [];
+            function count() { cnt.textContent = 'المحدد: ' + Object.keys(chosen).length; }
+            function paint() {
+                var q = search.value.trim().toLowerCase();
+                shown = all.filter(function (a) { return !q || String(a.discordTag).toLowerCase().indexOf(q) >= 0 || String(a.accountNumber).indexOf(q) >= 0; });
+                list.innerHTML = '';
+                if (!shown.length) list.appendChild(uiEl('div', 'rs-empty', 'ما فيه نتائج'));
+                shown.forEach(function (a) {
+                    var row = uiEl('label', 'rs-row' + (chosen[a._id] ? ' on' : ''));
+                    var cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    cb.checked = !!chosen[a._id];
+                    cb.onchange = function () {
+                        if (cb.checked) chosen[a._id] = true; else delete chosen[a._id];
+                        row.className = 'rs-row' + (cb.checked ? ' on' : '');
+                        count();
+                    };
+                    var info = uiEl('div', 'rs-info');
+                    info.appendChild(uiEl('b', '', a.discordTag));
+                    info.appendChild(uiEl('small', '', '#' + a.accountNumber + ' · ' + Number(a.balance || 0).toLocaleString() + ' $ · توفير ' + Number(a.savingsBalance || 0).toLocaleString() + ' $'));
+                    row.appendChild(cb); row.appendChild(info);
+                    list.appendChild(row);
+                });
+            }
+            search.oninput = paint;
+            selShown.onclick = function () { shown.forEach(function (a) { chosen[a._id] = true; }); paint(); count(); };
+            clr.onclick = function () { chosen = {}; paint(); count(); };
+            function close() { s.ov.remove(); }
+            no.onclick = close;
+            s.ov.addEventListener('mousedown', function (e) { if (e.target === s.ov) close(); });
+            go.onclick = async function () {
+                var ids = Object.keys(chosen);
+                if (!ids.length) { uiToast('اختر حساب واحد على الأقل', 'warning'); return; }
+                close();
+                var ok = await uiConfirm('تصفير الرصيد والتوفير لـ ' + ids.length + ' حساب؟', { title: '⚠️ تأكيد التصفير', danger: true, okText: 'نعم، صفّر', detail: 'ما يمكن التراجع عنه.' });
+                if (ok) shReset({ mode: 'selected', ids: ids });
+            };
+            paint();
+        }
 
         init();
     </script>
