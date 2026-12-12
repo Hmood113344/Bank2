@@ -106,7 +106,9 @@ const LoanSchema = new mongoose.Schema({
     closeType: String, // admin_pay (سداد من رصيد العميل) / admin_end (إنهاء من الإدارة) / auto_expiry (انتهاء بالتاريخ)
     graceEndsAt: Date,       // نهاية مهلة السداد بعد انتهاء القرض (status = expired)؛ بعدها تتوقف خدمات العميل لين يسدد
     suspendNotified: Boolean, // انرسل للعميل إشعار إيقاف الخدمات
-    lastRemindAt: Date        // آخر تذكير سداد أرسلته الإدارة للعميل
+    lastRemindAt: Date,       // آخر تذكير سداد أرسلته الإدارة للعميل
+    months: { type: Number, default: 0 }, // عدد أقساط القرض (0 = بدون تقسيط)
+    owed: { type: Number, default: 0 },
 });
 const Loan = mongoose.model("Loan", LoanSchema);
 
@@ -293,6 +295,7 @@ const BankSettingsSchema = new mongoose.Schema({
     disableRegister: { type: Boolean, default: false },
     disableTransfer: { type: Boolean, default: false },
     disableLoans: { type: Boolean, default: false },
+    loanInstallmentMonths: { type: Number, default: 0 },
     disableCards: { type: Boolean, default: false },
     disableSupport: { type: Boolean, default: false },
     disableSupportReason: { type: String, default: '' },
@@ -403,6 +406,7 @@ const ShopProductSchema = new mongoose.Schema({
     points: { type: Number, default: 15 },
     image: { type: String, default: '' },
     soldOut: { type: Boolean, default: false },
+    installmentMonths: { type: Number, default: 0 },
     active: { type: Boolean, default: true },
     createdBy: String,
     createdAt: { type: Date, default: Date.now }
@@ -2119,6 +2123,7 @@ app.post('/api/account/loan/request', checkMaintenance, async (req, res) => {
         if (await getLoanSuspension(req.user.id)) return res.json({ success: false, msg: "🚫 خدماتك موقوفة بسبب قرض منتهي لم يُسدَّد، سدّده أولاً" });
         const existLoan = await Loan.findOne({ discord: req.user.id, $or: [{ status: { $in: ['pending', 'approved'] } }, { status: 'expired', remaining: { $gt: 0 } }] });
         if (existLoan) return res.json({ success: false, msg: "عندك قرض قائم، سدد القرض الحالي أولاً" });
+        if (await tmOverdue(req.user.id)) return res.json({ success: false, msg: "عليك قسط متأخر، سدده أولاً" });
 
         await Loan.create({
             discord: req.user.id,
@@ -2150,12 +2155,8 @@ app.post('/api/account/loan/pay', checkMaintenance, async (req, res) => {
         const payAmount = Math.min(amountNum, loan.remaining);
         const newRemaining = loan.remaining - payAmount;
 
-        if (newRemaining <= 0) {
-            await Loan.findByIdAndUpdate(loan._id, { remaining: 0, status: 'paid' });
-        } else {
-            await Loan.findByIdAndUpdate(loan._id, { remaining: newRemaining });
-        }
-
+        const claimed = await Loan.findOneAndUpdate({ _id: loan._id, remaining: loan.remaining }, newRemaining <= 0 ? { remaining: 0, status: 'paid' } : { remaining: newRemaining });
+        if (!claimed) return res.json({ success: false, msg: "تغير المتبقي قبل شوي، جرب مرة ثانية" });
         await Account.findByIdAndUpdate(acc._id, { $inc: { balance: -payAmount } });
         await Transaction.create({
             fromDiscord: acc.discord, fromAccount: acc.accountNumber,
@@ -2315,6 +2316,9 @@ app.post('/api/superadmin/accounts/reset', isBankSuperAdmin, async (req, res) =>
         const accs = await Account.find(filter, { discord: 1, discordTag: 1, accountNumber: 1, balance: 1, savingsBalance: 1 }).lean();
         if (!accs.length) return res.json({ success: false, msg: "ما فيه حسابات للتصفير" });
         await Account.updateMany({ _id: { $in: accs.map(a => a._id) } }, { $set: { balance: 0, savingsBalance: 0 } });
+        const tmIds = { discord: { $in: accs.map(a => a.discord) } };
+        await Loan.updateMany(tmIds, { owed: 0 });
+        await TmPlan.updateMany(tmIds, { owed: 0 });
         const withMoney = accs.filter(a => (a.balance || 0) !== 0 || (a.savingsBalance || 0) !== 0);
         if (withMoney.length) {
             await Transaction.insertMany(withMoney.map(a => ({
@@ -2427,7 +2431,12 @@ app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
         if (acc.isFrozen) return res.json({ success: false, msg: "حسابك مجمد، تواصل مع إدارة البنك" });
         if (await getLoanSuspension(req.user.id)) return res.json({ success: false, msg: "🚫 خدماتك موقوفة بسبب قرض منتهي لم يُسدَّد. سدّد القرض أولاً." });
 
-        const taken = await Account.findOneAndUpdate({ _id: acc._id, isFrozen: false, balance: { $gte: p.price } }, { $inc: { balance: -p.price } });
+        const inst = req.body.installment === true;
+        if (inst) {
+            if (!(p.installmentMonths > 0)) return res.json({ success: false, msg: "هذا المنتج ما عليه تقسيط" });
+            if (await tmOverdue(req.user.id)) return res.json({ success: false, msg: "عليك قسط متأخر، سدده أولاً" });
+        }
+        const taken = inst ? acc : await Account.findOneAndUpdate({ _id: acc._id, isFrozen: false, balance: { $gte: p.price } }, { $inc: { balance: -p.price } });
         if (!taken) return res.json({ success: false, msg: `رصيدك غير كافٍ (السعر ${p.price.toLocaleString()} $)` });
 
         let applied = null;
@@ -2448,9 +2457,17 @@ app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
             if (!applied) throw new Error(r.status === 404 ? 'موقع فلاش ما عنده مسار تنفيذ المتجر (/api/bank/shop-apply) — لازم يتحدّث ملف فلاش' : `رد غير مفهوم من فلاش (حالة ${r.status})`);
             if (!applied.success) throw new Error(applied.msg || `فلاش رفض التنفيذ (حالة ${r.status})`);
         } catch (e) {
-            await Account.findByIdAndUpdate(acc._id, { $inc: { balance: p.price } });
+            if (!inst) await Account.findByIdAndUpdate(acc._id, { $inc: { balance: p.price } });
             console.log('❌ المتجر:', e.message);
-            return res.json({ success: false, msg: `ما تم الشراء ورجعنا لك المبلغ كامل.\nالسبب: ${e.message}` });
+            return res.json({ success: false, msg: `ما تم الشراء وما انخصم منك شي.\nالسبب: ${e.message}` });
+        }
+
+        if (inst) {
+            await TmPlan.create({ discord: acc.discord, discordTag: acc.discordTag, name: p.name, amount: p.price, remaining: p.price, months: p.installmentMonths });
+            await Notification.create({ discord: acc.discord, message: `🛒 قسّطت «${p.name}» (${p.price.toLocaleString()} $) على ${p.installmentMonths} شهر.`, type: 'success' });
+            await BankLog.create({ action: 'shop_purchase', description: `شراء بالتقسيط «${p.name}» بمبلغ ${p.price.toLocaleString()} $ على ${p.installmentMonths} شهر`, performedBy: acc.discord, performedByTag: acc.discordTag });
+            bumpActivity();
+            return res.json({ success: true, msg: `تم الشراء بالتقسيط. ${applied.msg || ''}`.trim() });
         }
 
         const fund = await getFundAccount();
@@ -2488,10 +2505,11 @@ app.put('/api/admin/loans/:id/:action', isStaffOrAbove, async (req, res) => {
             // تحديد تاريخ انتهاء القرض إن كان مفعلاً
             const settings = await BankSettings.findOne();
             let expiryDate = undefined;
-            if (settings?.loanExpiryDays > 0 && (settings.loanExpiryApplyTo === 'new' || settings.loanExpiryApplyTo === 'both')) {
+            const months = settings?.loanInstallmentMonths || 0;
+            if (!months && settings?.loanExpiryDays > 0 && (settings.loanExpiryApplyTo === 'new' || settings.loanExpiryApplyTo === 'both')) {
                 expiryDate = new Date(Date.now() + settings.loanExpiryDays * 24 * 60 * 60 * 1000);
             }
-            await Loan.findByIdAndUpdate(id, { status: 'approved', approvedAt: new Date(), ...(expiryDate ? { expiresAt: expiryDate } : {}) });
+            await Loan.findByIdAndUpdate(id, { status: 'approved', approvedAt: new Date(), months, ...(expiryDate ? { expiresAt: expiryDate } : {}) });
             await Account.findOneAndUpdate({ discord: loan.discord }, { $inc: { balance: loan.amount } });
             await Transaction.create({
                 toDiscord: loan.discord,
@@ -3176,6 +3194,7 @@ app.delete('/api/superadmin/accounts/:id', isBankSuperAdmin, async (req, res) =>
         // مسح بيانات الشخص نهائياً من جداول البنك لكي يبدأ من الصفر
         await Account.findByIdAndDelete(req.params.id);
         await Loan.deleteMany({ discord: userDiscordId });
+        await TmPlan.deleteMany({ discord: userDiscordId });
         await Notification.deleteMany({ discord: userDiscordId });
         await CardRequest.deleteMany({ discord: userDiscordId });
         await SupportTicket.deleteMany({ discord: userDiscordId });
@@ -3398,7 +3417,7 @@ app.post('/api/superadmin/loan-expiry', isBankSuperAdmin, async (req, res) => {
         // إذا يطبق على القروض الحالية
         if (days > 0 && (loanExpiryApplyTo === 'existing' || loanExpiryApplyTo === 'both')) {
             const expiryDate = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-            await Loan.updateMany({ status: 'approved', expiresAt: { $exists: false } }, { expiresAt: expiryDate });
+            await Loan.updateMany({ status: 'approved', expiresAt: { $exists: false }, months: { $in: [null, 0] } }, { expiresAt: expiryDate });
         }
         await BankLog.create({ action: 'update_loan_expiry', description: `تم تحديث انتهاء القروض: ${days} يوم — يطبق على: ${loanExpiryApplyTo}`, performedBy: req.user.id, performedByTag: req.user.username });
         res.json({ success: true, msg: "تم حفظ إعدادات انتهاء القروض" });
@@ -3419,6 +3438,202 @@ app.put('/api/superadmin/cards/:id/set-expiry', isBankSuperAdmin, async (req, re
 });
 
 // ── API: polling للمستخدم (تحديث تلقائي) ──
+// ═══════════ نظام التقسيط (تمارا) — داخل اللعبة فقط ═══════════
+const TM_MONTHS = [1, 2, 3, 4, 6, 9, 12, 18, 24];
+const TmPlan = mongoose.model('TmPlan', new mongoose.Schema({
+    discord: String, discordTag: String, name: String,
+    amount: Number, remaining: Number, months: Number,
+    status: { type: String, default: 'approved' }, // approved / paid
+    owed: { type: Number, default: 0 },            // اللي نزل بالسالب وما وصل المخزن بعد
+    approvedAt: { type: Date, default: Date.now }
+}));
+
+// مخزن تمارا: كل الأقساط المحصلة تتجمع هنا
+const TmVault = mongoose.model('TmVault', new mongoose.Schema({ total: { type: Number, default: 0 } }));
+const tmRound = n => Math.round(n * 100) / 100;
+async function tmToVault(n) { if (n > 0) await TmVault.updateOne({}, { $inc: { total: n } }, { upsert: true }); }
+// شهور حقيقية: 31 يناير + شهر = آخر يوم في فبراير
+function tmAddMonths(date, n) {
+    const d = new Date(date), day = d.getDate();
+    d.setDate(1); d.setMonth(d.getMonth() + n);
+    d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+    return d;
+}
+// جدول الأقساط يُحسب من المدفوع (المبلغ - المتبقي)، فأي سداد يدوي ينحسب تلقائياً
+function tmSchedule(x, now = new Date()) {
+    const paid = x.amount - x.remaining;
+    const rows = [];
+    let prev = 0;
+    for (let k = 1; k <= x.months; k++) {
+        const cum = k === x.months ? x.amount : Math.floor(x.amount * k / x.months);
+        const due = tmAddMonths(x.approvedAt, k);
+        rows.push({ n: k, due, amount: cum - prev, cum, paid: paid >= cum, late: paid < cum && now >= due });
+        prev = cum;
+    }
+    return rows;
+}
+async function tmDebts(discord) {
+    const q = { remaining: { $gt: 0 }, months: { $gt: 0 } };
+    if (discord) q.discord = String(discord);
+    const [loans, plans] = await Promise.all([
+        Loan.find(Object.assign({ status: { $in: ['approved', 'expired'] } }, q)).lean(),
+        TmPlan.find(Object.assign({ status: 'approved' }, q)).lean()
+    ]);
+    return loans.map(d => Object.assign(d, { kind: 'loan', name: 'قرض بنكي' }))
+        .concat(plans.map(d => Object.assign(d, { kind: 'plan' })))
+        .sort((a, b) => new Date(a.approvedAt) - new Date(b.approvedAt));
+}
+async function tmLog(acc, debt, amount, why) {
+    await Transaction.create({ fromDiscord: acc.discord, fromAccount: acc.accountNumber, amount,
+        type: debt.kind === 'loan' ? 'loan_pay' : 'installment_pay', note: `قسط ${debt.name} (${why})` });
+}
+// يسدد مبلغ من دين: من الرصيد ثم التوفير. force = انتهت المدة: ينسحب كامل ولو نزل الرصيد بالسالب
+async function tmTake(debt, want, force) {
+    const Model = debt.kind === 'loan' ? Loan : TmPlan;
+    const acc = await Account.findOne({ discord: debt.discord });
+    if (!acc || !(want > 0)) return null;
+    const fromBal = Math.min(Math.max(acc.balance, 0), want);
+    const fromSav = tmRound(Math.min(Math.max(acc.savingsBalance || 0, 0), want - fromBal));
+    const short = tmRound(want - fromBal - fromSav);
+    if (short > 0 && !force) return null;
+    const left = tmRound(Math.max(0, debt.remaining - want));
+    const claimed = await Model.findOneAndUpdate(
+        { _id: debt._id, remaining: debt.remaining, status: debt.status },
+        { $set: { remaining: left, status: left <= 0 ? 'paid' : debt.status }, $inc: { owed: short } });
+    if (!claimed) return null;
+    const filter = { _id: acc._id, balance: acc.balance };
+    if (fromSav > 0) filter.savingsBalance = { $gte: fromSav };
+    const taken = await Account.findOneAndUpdate(filter, { $inc: { balance: -(fromBal + short), savingsBalance: -fromSav } });
+    if (!taken) {
+        await Model.updateOne({ _id: debt._id }, { $set: { remaining: debt.remaining, status: debt.status }, $inc: { owed: -short } });
+        return null;
+    }
+    const got = tmRound(fromBal + fromSav);
+    await tmToVault(got);
+    if (got > 0) await tmLog(acc, debt, got, force ? 'انتهت المدة' : 'سداد يدوي');
+    bumpActivity();
+    return { got, short };
+}
+// انتهت مدة التقسيط: ينسحب كل المتبقي مرة وحدة
+async function tmExpire() {
+    for (const d of await tmDebts()) {
+        if (new Date() < tmAddMonths(d.approvedAt, d.months)) continue;
+        const r = await tmTake(d, d.remaining, true);
+        if (r) await Notification.create({ discord: d.discord, type: 'warning',
+            message: `⏰ انتهت مدة «${d.name}» وانسحب المتبقي كامل (${d.remaining.toLocaleString()} $).${r.short > 0 ? ` رصيدك صار بالسالب، وأي مبلغ يجيك يروح للسداد.` : ''}` });
+    }
+}
+// أي فلوس تدخل على الرصيد السالب تنتقل لمخزن تمارا
+async function tmRecover() {
+    const loans = await Loan.find({ owed: { $gt: 0 } }).lean();
+    const plans = await TmPlan.find({ owed: { $gt: 0 } }).lean();
+    const list = loans.map(d => Object.assign(d, { kind: 'loan', name: 'قرض بنكي' }))
+        .concat(plans.map(d => Object.assign(d, { kind: 'plan' })))
+        .sort((a, b) => new Date(a.approvedAt) - new Date(b.approvedAt));
+    for (const uid of new Set(list.map(d => d.discord))) {
+        const mine = list.filter(d => d.discord === uid);
+        const acc = await Account.findOne({ discord: uid });
+        if (!acc) continue;
+        let got = tmRound(mine.reduce((a, d) => a + d.owed, 0) - Math.max(0, -acc.balance));
+        for (const d of mine) {
+            const part = Math.min(d.owed, got);
+            if (!(part > 0)) break;
+            const Model = d.kind === 'loan' ? Loan : TmPlan;
+            const claimed = await Model.findOneAndUpdate({ _id: d._id, owed: d.owed }, { owed: tmRound(d.owed - part) });
+            if (!claimed) continue;
+            await tmToVault(part);
+            await tmLog(acc, d, part, 'سداد السالب');
+            got = tmRound(got - part);
+        }
+    }
+}
+let tmRunning = null;
+function tmSweep() {
+    if (!tmRunning) tmRunning = (async () => {
+        try { await tmExpire(); await tmRecover(); }
+        catch (e) { console.log('❌ التقسيط:', e.message); }
+    })().finally(() => { tmRunning = null; });
+    return tmRunning;
+}
+setInterval(tmSweep, 10 * 1000);
+
+// متأخر = انتهت مدته ولسا ما وصل المخزن كامل
+async function tmOverdue(discord) {
+    await tmSweep();
+    const q = { discord: String(discord), owed: { $gt: 0 } };
+    return !!((await Loan.exists(q)) || (await TmPlan.exists(q)));
+}
+
+app.get('/api/tamara/me', checkMaintenance, async (req, res) => {
+    if (!req.isAuthenticated()) return res.json({ success: false, msg: 'يجب تسجيل الدخول' });
+    try {
+        await tmSweep();
+        const acc = await Account.findOne({ discord: req.user.id });
+        if (!acc) return res.json({ success: false, msg: 'ليس لديك حساب' });
+        const debts = (await tmDebts(req.user.id)).map(d => ({ id: String(d._id), kind: d.kind, name: d.name, amount: d.amount, remaining: d.remaining, rows: tmSchedule(d) }));
+        const history = await Transaction.find({ fromDiscord: req.user.id, type: { $in: ['installment_pay', 'loan_pay'] } }).sort({ createdAt: -1 }).limit(30).lean();
+        const products = (await ShopProduct.find({ active: true }).sort({ price: 1 }).lean()).map(shopDecorate);
+        const senior = (await getBankRole(req.user.id)) === 'super_admin';
+        const out = { success: true, balance: acc.balance, savings: acc.savingsBalance || 0, debts, history, products, senior, monthsList: TM_MONTHS };
+        if (senior) {
+            const s = await BankSettings.findOne();
+            const v = await TmVault.findOne();
+            out.vault = v ? v.total : 0;
+            out.loanMonths = (s && s.loanInstallmentMonths) || 0;
+            out.all = (await tmDebts()).map(d => ({ who: d.discordTag, name: d.name, remaining: d.remaining, late: tmSchedule(d).some(r => r.late) }));
+        }
+        res.json(out);
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+// scope: one = القسط الأول (الجاي) | all = كل المتبقي. id = '*' يعني كل الخطط
+app.post('/api/tamara/pay', checkMaintenance, async (req, res) => {
+    if (!req.isAuthenticated()) return res.json({ success: false, msg: 'يجب تسجيل الدخول' });
+    try {
+        await tmSweep();
+        const id = String(req.body.id);
+        const debts = (await tmDebts(req.user.id)).filter(d => id === '*' || String(d._id) === id);
+        if (!debts.length) return res.json({ success: false, msg: 'ما لقينا هذي الأقساط' });
+        const wants = debts.map(d => {
+            if (req.body.scope === 'all') return d.remaining;
+            const row = tmSchedule(d).find(r => !r.paid);
+            return row ? tmRound(Math.min(d.remaining, row.cum - (d.amount - d.remaining))) : 0;
+        });
+        const acc = await Account.findOne({ discord: req.user.id });
+        if (!acc || acc.isFrozen) return res.json({ success: false, msg: 'حسابك مجمد أو غير موجود' });
+        const have = Math.max(acc.balance, 0) + Math.max(acc.savingsBalance || 0, 0);
+        const total = tmRound(wants.reduce((a, b) => a + b, 0));
+        if (have < total) return res.json({ success: false, msg: `رصيدك مع التوفير ما يكفي (المطلوب ${total.toLocaleString()} $)` });
+        let paid = 0;
+        for (let i = 0; i < debts.length; i++) { const r = await tmTake(debts[i], wants[i], false); if (r) paid += r.got; }
+        res.json(paid > 0 ? { success: true, msg: `تم سداد ${tmRound(paid).toLocaleString()} $` } : { success: false, msg: 'ما انسحب شي، جرب مرة ثانية' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+function tmMonthsInput(v) { const n = Number(v); return n === 0 || TM_MONTHS.includes(n) ? n : null; }
+
+app.post('/api/superadmin/shop/products/:id/installment', isBankSuperAdmin, async (req, res) => {
+    try {
+        const months = tmMonthsInput(req.body.months);
+        if (months === null || !mongoose.Types.ObjectId.isValid(req.params.id)) return res.json({ success: false, msg: 'طلب غير صحيح' });
+        const p = await ShopProduct.findByIdAndUpdate(req.params.id, { installmentMonths: months }, { new: true });
+        if (!p) return res.json({ success: false, msg: 'المنتج غير موجود' });
+        await BankLog.create({ action: 'shop_edit', description: `تقسيط «${p.name}»: ${months ? months + ' شهر' : 'متوقف'}`, performedBy: req.user.id, performedByTag: req.user.username });
+        bumpActivity();
+        res.json({ success: true, msg: months ? `صار التقسيط ${months} شهر` : 'تم إيقاف التقسيط' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+app.post('/api/superadmin/tamara/loan-months', isBankSuperAdmin, async (req, res) => {
+    try {
+        const months = tmMonthsInput(req.body.months);
+        if (months === null) return res.json({ success: false, msg: 'مدة غير صحيحة' });
+        await BankSettings.updateOne({}, { loanInstallmentMonths: months });
+        await BankLog.create({ action: 'update_loan_expiry', description: `تقسيط القروض: ${months ? months + ' شهر' : 'متوقف'}`, performedBy: req.user.id, performedByTag: req.user.username });
+        res.json({ success: true, msg: 'تم الحفظ (يطبق على القروض اللي توافق عليها من الآن)' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
 app.get('/api/poll/user', checkMaintenance, async (req, res) => {
     if (!req.isAuthenticated()) return res.json({});
     try {
@@ -4051,6 +4266,151 @@ app.delete('/api/support/admin/tickets/:id', supMw, supSeniorOnly, async (req, r
 });
 
 // ── الصفحة الرئيسية ─────────────────────────────────────────────────────────
+function tmClient() {
+    var NAME = 'تمارا';
+    var data = null, tab = 'home', busy = false;
+    var css = '#tm{position:fixed;left:0;right:0;bottom:0;top:0;z-index:9995;background:#f2f6f4;color:#10231f;display:none;flex-direction:column;font-family:Tajawal,sans-serif;direction:rtl}'
+        + '#tm.on{display:flex}#tm header{display:flex;justify-content:space-between;align-items:center;padding:14px 16px;background:#0f4d40;color:#fff}#tm header b{font-size:1.5rem;font-weight:900}'
+        + '#tm button{font-family:inherit;cursor:pointer;border:0}#tm .x{background:rgba(255,255,255,.14);color:#fff;border-radius:99px;padding:7px 14px}'
+        + '#tm main{flex:1;overflow-y:auto;padding:16px;width:100%;max-width:560px;margin:0 auto;box-sizing:border-box}'
+        + '#tm nav{display:flex;background:#fff;border-top:1px solid #dbe6e2;padding:6px 4px calc(6px + env(safe-area-inset-bottom,0px))}#tm nav button{flex:1;background:none;color:#60756f;padding:9px 2px;border-radius:10px;font-weight:700;font-size:.82rem}#tm nav button.on{background:#dff0ea;color:#0f4d40}'
+        + '#tm .box{background:#fff;border:1px solid #dbe6e2;border-radius:16px;padding:16px;margin-bottom:12px}#tm h3{margin:0 0 10px;font-size:1.05rem}#tm .big{font-size:2.4rem;font-weight:900;line-height:1.2}#tm .mut{color:#60756f;font-size:.85rem}'
+        + '#tm .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #eef3f1}#tm .row:last-child{border:0}'
+        + '#tm .strip{display:flex;gap:3px;margin:12px 0}#tm .strip i{flex:1;height:10px;border-radius:3px;background:#dbe6e2}#tm .strip i.p{background:#0f6b57}#tm .strip i.n{background:#e8a317}#tm .strip i.l{background:#c23b3b}'
+        + '#tm .go{background:#0f6b57;color:#fff;border-radius:12px;padding:10px 16px;font-weight:800}#tm .alt{background:#dff0ea;color:#0f4d40;border-radius:12px;padding:10px 16px;font-weight:800}#tm .late{color:#c23b3b;font-weight:800}'
+        + '#tm select{width:auto;background:#fff;color:#10231f;border:1px solid #c7d8d2;border-radius:10px;padding:8px;font-family:inherit}';
+    var st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
+    var el = document.createElement('div'); el.id = 'tm'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', NAME);
+    el.innerHTML = '<header><b>' + NAME + '</b><button class="x" data-a="close">رجوع للبنك</button></header><main></main><nav></nav>';
+    document.body.appendChild(el);
+
+    function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+    function money(n) { return Number(n || 0).toLocaleString('en-US') + ' $'; }
+    function day(d) { return new Date(d).toLocaleDateString('ar-SA-u-ca-gregory', { day: 'numeric', month: 'long', year: 'numeric' }); }
+    function nextRow(d) { return d.rows.find(function (r) { return !r.paid; }); }
+    function empty(t) { return '<div class="box mut">' + t + '</div>'; }
+
+    function debtHtml(d, full) {
+        var nx = nextRow(d);
+        var h = '<div class="box"><div class="row"><h3>' + esc(d.name) + '</h3><span class="mut">المتبقي ' + money(d.remaining) + '</span></div><div class="strip">'
+            + d.rows.map(function (r) { return '<i class="' + (r.paid ? 'p' : r.late ? 'l' : r === nx ? 'n' : '') + '"></i>'; }).join('') + '</div>';
+        if (full) h += d.rows.map(function (r) { return '<div class="row"><span>قسط ' + r.n + ' — ' + day(r.due) + '</span>' + (r.paid ? '<span>' + money(r.amount) + ' ✓ مدفوع</span>' : '<button class="alt" data-a="pay" data-id="' + d.id + '">سدد ' + money(r.amount) + '</button>') + '</div>'; }).join('');
+        h += '<div class="mut">تنتهي المدة ' + day(d.rows[d.rows.length - 1].due) + '</div><div class="row"><button class="go" data-a="pay" data-id="' + d.id + '">سدد</button></div></div>';
+        return h;
+    }
+    function payForm(id) {
+        var list = data.debts.filter(function (d) { return id === '*' || d.id === id; });
+        var all = 0, one = 0;
+        list.forEach(function (d) { var r = nextRow(d); all += d.remaining; if (r) one += Math.min(d.remaining, r.cum - (d.amount - d.remaining)); });
+        var s = uiShell('info', 'سداد الأقساط');
+        s.box.appendChild(uiEl('div', 'ui-msg', 'وش تبي تسدد؟'));
+        var sel = document.createElement('select');
+        [['all', 'القسط كامل (كل المتبقي): ' + money(all)], ['one', 'القسط الأول بس (الجاي): ' + money(one)]].forEach(function (x) { var o = document.createElement('option'); o.value = x[0]; o.textContent = x[1]; sel.appendChild(o); });
+        s.box.appendChild(sel);
+        var row = uiEl('div', 'ui-actions'), ok = uiEl('button', 'btn btn-blue', 'سدد'), no = uiEl('button', 'btn ui-cancel', 'إلغاء');
+        row.appendChild(ok); row.appendChild(no); s.box.appendChild(row);
+        var shut = function () { var ov = s.box.closest('.ui-ov'); if (ov) ov.remove(); };
+        no.onclick = shut;
+        ok.onclick = function () { shut(); send('/api/tamara/pay', { id: id, scope: sel.value }); };
+    }
+    var pages = {
+        home: function () {
+            var total = data.debts.reduce(function (a, d) { return a + d.remaining; }, 0);
+            var next = data.debts.map(function (d) { return { d: d, r: nextRow(d) }; }).filter(function (x) { return x.r; }).sort(function (a, b) { return new Date(a.r.due) - new Date(b.r.due); })[0];
+            return '<div class="box"><div class="mut">اللي باقي عليك</div><div class="big">' + money(total) + '</div><div class="mut">رصيدك ' + money(data.balance) + ' — التوفير ' + money(data.savings) + '</div>' + (data.balance < 0 ? '<div class="late">رصيدك بالسالب، أي مبلغ يجيك يروح للسداد.</div>' : '') + (total > 0 ? '<div class="row"><button class="go" data-a="pay" data-id="*">سدد الأقساط</button></div>' : '') + '</div>'
+                + (next ? '<h3>أقرب قسط: ' + day(next.r.due) + '</h3>' + debtHtml(next.d, false) : empty('ما عليك أقساط. تقدر تشتري بالتقسيط من صفحة المنتجات.'));
+        },
+        plans: function () { return data.debts.length ? data.debts.map(function (d) { return debtHtml(d, true); }).join('') : empty('ما عندك خطط تقسيط حالياً.'); },
+        shop: function () {
+            var list = data.products.filter(function (p) { return p.installmentMonths > 0; });
+            if (!list.length) return empty('ما فيه منتجات بالتقسيط حالياً.');
+            return list.map(function (p) {
+                return '<div class="box"><div class="row"><div><h3>' + esc(p.name) + '</h3><div class="mut">' + esc(p.effectLabel) + '</div></div><b>' + money(p.price) + '</b></div><div class="row"><span>' + p.installmentMonths + ' شهر، تقريباً ' + money(Math.floor(p.price / p.installmentMonths)) + ' بالشهر</span>'
+                    + (p.soldOut ? '<span class="late">نفد</span>' : '<button class="go" data-a="buy" data-id="' + p._id + '">قسّطها</button>') + '</div></div>';
+            }).join('');
+        },
+        log: function () { return data.history.length ? '<div class="box">' + data.history.map(function (t) { return '<div class="row"><div>' + esc(t.note) + '<div class="mut">' + day(t.createdAt) + '</div></div><b>' + money(t.amount) + '</b></div>'; }).join('') + '</div>' : empty('ما فيه دفعات مسجلة.'); },
+        how: function () { return '<div class="box"><h3>كيف يشتغل ' + NAME + '</h3><p>تشتري الحين ويوصلك المنتج فوراً، والمبلغ يتقسم على شهور بدون أي زيادة.</p><p>تقدر تسدد قسط قسط أو الكل متى ما تبي، من رصيدك وبعده التوفير.</p><p>ما ينسحب منك شي تلقائي إلا إذا انتهت المدة كاملة: ينسحب كل المتبقي، ولو ما يكفي ينزل رصيدك بالسالب.</p><p>أي مبلغ يجيك وأنت بالسالب يروح للسداد، وما تقدر تقسّط أو تطلب قرض لين تخلصه.</p></div>'; },
+        admin: function () {
+            function sel(a, id, v) { return '<select data-a="' + a + '" data-id="' + id + '">' + [0].concat(data.monthsList).map(function (m) { return '<option value="' + m + '"' + (m === (v || 0) ? ' selected' : '') + '>' + (m ? m + ' شهر' : 'بدون تقسيط') + '</option>'; }).join('') + '</select>'; }
+            return '<div class="box"><div class="mut">مخزن تمارا</div><div class="big">' + money(data.vault) + '</div></div>'
+                + '<div class="box"><div class="row"><h3>تقسيط القروض</h3>' + sel('loanm', '', data.loanMonths) + '</div></div>'
+                + '<div class="box"><h3>تقسيط المنتجات</h3>' + data.products.map(function (p) { return '<div class="row"><span>' + esc(p.name) + '</span>' + sel('prodm', p._id, p.installmentMonths) + '</div>'; }).join('') + '</div>'
+                + '<div class="box"><h3>أقساط العملاء</h3>' + (data.all.map(function (d) { return '<div class="row"><span>' + esc(d.who) + ' — ' + esc(d.name) + '</span><span class="' + (d.late ? 'late' : '') + '">' + money(d.remaining) + (d.late ? ' متأخر' : '') + '</span></div>'; }).join('') || '<div class="mut">ما فيه أقساط مفتوحة.</div>') + '</div>';
+        }
+    };
+    function paint() {
+        var tabs = [['home', 'الرئيسية'], ['plans', 'أقساطي'], ['shop', 'المنتجات'], ['log', 'دفعاتي'], ['how', 'الشرح']];
+        if (data.senior) tabs.push(['admin', 'للكبار']);
+        el.querySelector('nav').innerHTML = tabs.map(function (t) { return '<button data-a="tab" data-id="' + t[0] + '" class="' + (t[0] === tab ? 'on' : '') + '">' + t[1] + '</button>'; }).join('');
+        el.querySelector('main').innerHTML = pages[tab]();
+    }
+    async function load() {
+        try {
+            var d = await (await fetch('/api/tamara/me')).json();
+            if (!d.success) { el.querySelector('main').innerHTML = empty(esc(d.msg || 'تعذر التحميل')); return; }
+            data = d; paint();
+        } catch (e) { el.querySelector('main').innerHTML = empty('تعذر الاتصال، ارجع وافتح الصفحة مرة ثانية.'); }
+    }
+    async function send(url, body) {
+        if (busy) return; busy = true;
+        try {
+            var r = await (await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+            uiToast(r.msg, r.success ? 'success' : 'danger');
+        } catch (e) { uiToast('تعذر الاتصال بالسيرفر', 'danger'); }
+        busy = false;
+        await load();
+        try { loadDashboard(); } catch (e) {}
+    }
+    window.tmOpen = function () {
+        var banner = document.getElementById('sim-warning-banner');
+        el.style.top = banner ? Math.max(0, banner.getBoundingClientRect().bottom) + 'px' : '0';
+        tab = 'home'; el.classList.add('on');
+        el.querySelector('main').innerHTML = empty('جاري التحميل...'); el.querySelector('nav').innerHTML = '';
+        load();
+    };
+    window.tmBuy = async function (id) {
+        var p = (window.shCache || []).concat(data ? data.products : []).find(function (x) { return x._id === id; });
+        if (!p) return;
+        var ok = await uiConfirm('تقسّط «' + p.name + '» على ' + p.installmentMonths + ' شهر؟', { title: 'تأكيد التقسيط', okText: 'نعم، قسّطها', cancelText: 'إلغاء', detail: 'الإجمالي ' + money(p.price) + '، تقريباً ' + money(Math.floor(p.price / p.installmentMonths)) + ' كل شهر' });
+        if (!ok) return;
+        await send('/api/shop/buy', { id: p._id, installment: true });
+        try { loadShop(); } catch (e) {}
+    };
+    // من لوحة المتجر: نموذج يختار فيه الكبار عدد الشهور
+    window.tmForm = function (id) {
+        var p = (window.shAdminCache || []).find(function (x) { return x._id === id; });
+        if (!p) return;
+        var s = uiShell('info', 'نظام التقسيط: ' + p.name);
+        s.box.appendChild(uiEl('div', 'ui-msg', 'كم شهر التقسيط؟'));
+        var sel = document.createElement('select');
+        [0, 1, 2, 3, 4, 6, 9, 12, 18, 24].forEach(function (m) { var o = document.createElement('option'); o.value = m; o.textContent = m ? m + ' شهر' : 'بدون تقسيط'; sel.appendChild(o); });
+        sel.value = p.installmentMonths || 0;
+        s.box.appendChild(sel);
+        var row = uiEl('div', 'ui-actions'), ok = uiEl('button', 'btn btn-blue', 'حفظ'), no = uiEl('button', 'btn ui-cancel', 'إلغاء');
+        row.appendChild(ok); row.appendChild(no); s.box.appendChild(row);
+        var shut = function () { var ov = s.box.closest('.ui-ov'); if (ov) ov.remove(); };
+        no.onclick = shut;
+        ok.onclick = async function () { shut(); await send('/api/superadmin/shop/products/' + id + '/installment', { months: Number(sel.value) }); try { loadShopAdmin(); } catch (e) {} };
+    };
+    el.addEventListener('click', async function (e) {
+        var b = e.target.closest('button[data-a]');
+        if (!b) return;
+        var a = b.dataset.a, id = b.dataset.id;
+        if (a === 'close') el.classList.remove('on');
+        else if (a === 'tab') { tab = id; paint(); }
+        else if (a === 'buy') window.tmBuy(id);
+        else if (a === 'pay') payForm(id);
+    });
+    el.addEventListener('change', function (e) {
+        var s = e.target.closest('select[data-a]');
+        if (!s) return;
+        if (s.dataset.a === 'loanm') send('/api/superadmin/tamara/loan-months', { months: Number(s.value) });
+        else send('/api/superadmin/shop/products/' + s.dataset.id + '/installment', { months: Number(s.value) });
+    });
+}
+const TM_JS = '(' + tmClient.toString() + ')();';
+
 app.use(async (req, res) => {
     const FLASH_HOME = flashHome(req);
     res.set('Cache-Control', 'no-store');
@@ -4461,6 +4821,7 @@ app.use(async (req, res) => {
                 <li><button onclick="goPage('notifications')" id="nav-notifications">🔔 <span id="notif-count"></span>إشعارات</button></li>
                 <li><button onclick="goPage('cards')" id="nav-cards">💳 بطاقاتي</button></li>
                 <li><button onclick="goPage('shop')" id="nav-shop">🛒 المتجر</button></li>
+                <li><button onclick="tmOpen()">💳 تمارا</button></li>
                 <li><button onclick="openSupportModal()" id="nav-support">🎧 خدمة العملاء</button></li>
             </ul>
             <div id="auth-section"></div>
@@ -4477,6 +4838,7 @@ app.use(async (req, res) => {
             <button onclick="mobileGoPage('notifications')" id="mnav-notifications">🔔 <span id="mnav-notif-count"></span>إشعارات</button>
             <button onclick="mobileGoPage('cards')" id="mnav-cards">💳 بطاقاتي</button>
             <button onclick="mobileGoPage('shop')" id="mnav-shop">🛒 المتجر</button>
+            <button onclick="closeMobileMenu(); tmOpen()">💳 تمارا</button>
             <button onclick="openSupportModal(); closeMobileMenu()">🎧 خدمة العملاء</button>
         </div>
 
@@ -5543,7 +5905,7 @@ app.use(async (req, res) => {
                 container.innerHTML = '<div class="card" style="text-align:center; color:#64748b;">لا توجد معاملات بعد.</div>';
                 return;
             }
-            const typeLabel = { transfer: 'تحويل', deposit: 'إيداع', withdraw: 'سحب', loan_receive: 'قرض', loan_pay: 'سداد قرض', savings_deposit: 'إيداع توفير', savings_withdraw: 'سحب توفير', interest: 'فائدة توفير', shop_purchase: 'شراء من المتجر' };
+            const typeLabel = { transfer: 'تحويل', deposit: 'إيداع', withdraw: 'سحب', loan_receive: 'قرض', loan_pay: 'سداد قرض', installment_pay: 'قسط تمارا', savings_deposit: 'إيداع توفير', savings_withdraw: 'سحب توفير', interest: 'فائدة توفير', shop_purchase: 'شراء من المتجر' };
             container.innerHTML = txs.map(tx => {
                 const isIn = tx.toAccount === currentAccount?.accountNumber && tx.type !== 'savings_deposit' && tx.type !== 'loan_pay';
                 const cls = tx.type === 'savings_deposit' || tx.type === 'savings_withdraw' ? 'tx-neutral' : (isIn ? 'tx-in' : 'tx-out');
@@ -6549,11 +6911,13 @@ app.use(async (req, res) => {
                 foot = '<div class="sh-adm-actions">'
                     + '<button class="btn btn-blue" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shEdit(this.dataset.id)">✏️ تعديل</button>'
                     + '<button class="btn" style="padding:4px 12px; font-size:0.78rem; background:' + (sold ? '#15803d' : '#b45309') + ';" data-id="' + p._id + '" onclick="shSold(this.dataset.id)">' + (sold ? '✅ رجوع للبيع' : '🚫 Sold out') + '</button>'
-                    + '<button class="btn btn-red" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shDelete(this.dataset.id)">🗑️ حذف</button></div>';
+                    + '<button class="btn btn-red" style="padding:4px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="shDelete(this.dataset.id)">🗑️ حذف</button>'
+                    + '<button class="btn btn-blue" style="width:100%; padding:5px 12px; font-size:0.78rem;" data-id="' + p._id + '" onclick="tmForm(this.dataset.id)">💳 نظام التقسيط' + (p.installmentMonths ? ' (' + p.installmentMonths + ' شهر)' : '') + '</button></div>';
             } else {
                 foot = sold
                     ? '<button class="btn shop-buy-off" disabled>Sold out</button>'
-                    : '<button class="btn btn-green" style="padding:6px 16px;" data-id="' + p._id + '" onclick="shBuy(this.dataset.id)">🛒 شراء</button>';
+                    : '<button class="btn btn-green" style="padding:6px 16px;" data-id="' + p._id + '" onclick="shBuy(this.dataset.id)">🛒 شراء</button>'
+                    + (p.installmentMonths ? '<button class="btn btn-blue" style="padding:6px 16px;" data-id="' + p._id + '" onclick="tmBuy(this.dataset.id)">💳 تقسيط ' + p.installmentMonths + ' شهر</button>' : '');
             }
             return '<div class="shop-card' + (p.active === false ? ' off' : '') + (sold ? ' sold' : '') + '">'
                 + '<div class="shop-img">' + img + overlay + '</div>'
@@ -6860,6 +7224,7 @@ app.use(async (req, res) => {
     </script>
     <script>${BANK_EXT_JS}</script>
     <script>${BANK_EXT2_JS}</script>
+    <script>${TM_JS}</script>
 
 <footer style="text-align: center; padding: 1.5rem; margin-top: 2rem; border-top: 1px solid rgba(59,130,246,0.2); background: rgba(5,15,30,0.8); color: #475569; font-size: 0.9rem;">
     <p>جميع الحقوق محفوظة © 2026 | <span style="color: #3b82f6; font-weight: bold;">بنك فلاش — Flash Bank</span></p>
