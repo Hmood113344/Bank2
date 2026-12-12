@@ -4269,16 +4269,16 @@ app.delete('/api/support/admin/tickets/:id', supMw, supSeniorOnly, async (req, r
 function tmClient() {
     var NAME = 'تمارا';
     var data = null, tab = 'home', busy = false;
-    var css = '#tm{position:fixed;left:0;right:0;bottom:0;top:0;z-index:9995;background:#f2f6f4;color:#10231f;display:none;flex-direction:column;font-family:Tajawal,sans-serif;direction:rtl}'
-        + '#tm.on{display:flex}#tm header{display:flex;justify-content:space-between;align-items:center;padding:14px 16px;background:#0f4d40;color:#fff}#tm header b{font-size:1.5rem;font-weight:900}'
-        + '#tm button{font-family:inherit;cursor:pointer;border:0}#tm .x{background:rgba(255,255,255,.14);color:#fff;border-radius:99px;padding:7px 14px}'
-        + '#tm main{flex:1;overflow-y:auto;padding:16px;width:100%;max-width:560px;margin:0 auto;box-sizing:border-box}'
-        + '#tm nav{display:flex;background:#fff;border-top:1px solid #dbe6e2;padding:6px 4px calc(6px + env(safe-area-inset-bottom,0px))}#tm nav button{flex:1;background:none;color:#60756f;padding:9px 2px;border-radius:10px;font-weight:700;font-size:.82rem}#tm nav button.on{background:#dff0ea;color:#0f4d40}'
-        + '#tm .box{background:#fff;border:1px solid #dbe6e2;border-radius:16px;padding:16px;margin-bottom:12px}#tm h3{margin:0 0 10px;font-size:1.05rem}#tm .big{font-size:2.4rem;font-weight:900;line-height:1.2}#tm .mut{color:#60756f;font-size:.85rem}'
-        + '#tm .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #eef3f1}#tm .row:last-child{border:0}'
-        + '#tm .strip{display:flex;gap:3px;margin:12px 0}#tm .strip i{flex:1;height:10px;border-radius:3px;background:#dbe6e2}#tm .strip i.p{background:#0f6b57}#tm .strip i.n{background:#e8a317}#tm .strip i.l{background:#c23b3b}'
-        + '#tm .go{background:#0f6b57;color:#fff;border-radius:12px;padding:10px 16px;font-weight:800}#tm .alt{background:#dff0ea;color:#0f4d40;border-radius:12px;padding:10px 16px;font-weight:800}#tm .late{color:#c23b3b;font-weight:800}'
-        + '#tm select{width:auto;background:#fff;color:#10231f;border:1px solid #c7d8d2;border-radius:10px;padding:8px;font-family:inherit}';
+    var css = '#tm{position:fixed;left:0;right:0;bottom:0;top:0;z-index:9995;background:linear-gradient(135deg,#0a1628 0%,#0d1f3c 40%,#0a2744 70%,#0d3060 100%);color:#e2e8f0;display:none;flex-direction:column;font-family:Tajawal,sans-serif;direction:rtl}'
+        + '#tm.on{display:flex}#tm header{display:flex;justify-content:space-between;align-items:center;min-height:65px;padding:0 16px;background:rgba(5,15,30,.95);border-bottom:1px solid rgba(59,130,246,.3)}#tm header b{font-size:1.4rem;font-weight:900;color:#60a5fa}'
+        + '#tm button{font-family:inherit;cursor:pointer;border:0}#tm .x{background:#e5b73b;color:#1a1a1a;font-weight:800;border-radius:8px;padding:8px 14px}'
+        + '#tm main{flex:1;overflow-y:auto;padding:16px;width:100%;max-width:950px;margin:0 auto;box-sizing:border-box}'
+        + '#tm nav{display:flex;position:static;height:auto;min-height:0;background:rgba(5,15,30,.95);border:0;border-top:1px solid rgba(59,130,246,.3);padding:6px 4px calc(6px + env(safe-area-inset-bottom,0px))}#tm nav button{flex:1;background:none;color:#94a3b8;border:1px solid transparent;padding:9px 2px;border-radius:8px;font-weight:700;font-size:.82rem}#tm nav button.on{background:rgba(59,130,246,.15);border-color:rgba(59,130,246,.4);color:#60a5fa}'
+        + '#tm .box{background:rgba(255,255,255,.04);border:1px solid rgba(59,130,246,.2);border-radius:16px;padding:1.2rem;margin-bottom:1.2rem}#tm h3{margin:0 0 10px;font-size:1.1rem;color:#60a5fa}#tm .big{font-size:2.2rem;font-weight:900;line-height:1.3;color:#60a5fa}#tm .mut{color:#94a3b8;font-size:.85rem}'
+        + '#tm .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid rgba(59,130,246,.12)}#tm .row:last-child{border:0}'
+        + '#tm .strip{display:flex;gap:3px;margin:12px 0}#tm .strip i{flex:1;height:10px;border-radius:3px;background:rgba(255,255,255,.1)}#tm .strip i.p{background:#22c55e}#tm .strip i.n{background:#eab308}#tm .strip i.l{background:#ef4444}'
+        + '#tm .go,#tm .alt{color:#fff;border-radius:8px;padding:.6rem 1.3rem;font-weight:700}#tm .go{background:linear-gradient(135deg,#1d4ed8,#3b82f6)}#tm .alt{background:linear-gradient(135deg,#15803d,#22c55e)}#tm .late{color:#fca5a5;font-weight:800}'
+        + '#tm select{width:auto;background:#0d1f3c;color:#e2e8f0;border:1px solid rgba(59,130,246,.3);border-radius:8px;padding:8px;font-family:inherit}';
     var st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
     var el = document.createElement('div'); el.id = 'tm'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', NAME);
     el.innerHTML = '<header><b>' + NAME + '</b><button class="x" data-a="close">رجوع للبنك</button></header><main></main><nav></nav>';
