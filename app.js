@@ -1195,7 +1195,7 @@ function startAdminPolling() {
             }
             var ch = data.lastActivity && lastSeenAdminActivity && data.lastActivity !== lastSeenAdminActivity;
             if (ch) {
-                [['accounts', 'loadAdminAccounts'], ['loans', 'loadAdminLoans'], ['cards', 'loadAdminCards'], ['bank-log', 'loadBankLog']].forEach(function (p) {
+                [['accounts', 'loadAdminAccounts'], ['loans', 'loadAdminLoans'], ['cards', 'loadAdminCards'], ['bank-log', 'loadBankLog'], ['shop', 'loadShopAdmin']].forEach(function (p) {
                     var s = document.getElementById('atab-' + p[0] + '-section');
                     if (s && s.style.display !== 'none' && typeof window[p[1]] === 'function') window[p[1]]();
                 });
@@ -2344,9 +2344,32 @@ app.post('/api/superadmin/accounts/reset', isBankSuperAdmin, async (req, res) =>
     } catch (e) { res.json({ success: false, msg: e.message }); }
 });
 
+// ═══════════ قيود الشراء: نوع المنتج ومهلة النقاط ═══════════
+const ShopCooldown = mongoose.model('ShopCooldown', new mongoose.Schema({ discord: { type: String, unique: true }, until: Date }));
+const SHOP_POINTS_MONTHS = 2; // بعد أي شراء فيه نقاط (كاش أو تقسيط)
+const shopBusy = new Set();   // يمنع طلبين شراء لنفس الشخص بنفس اللحظة
+function shopCats(p) { const e = shopEffectOf(p); return e ? [...new Set(e.ops.map(o => o.op))] : []; }
+async function shopRules(uid) {
+    const c = await ShopCooldown.findOne({ discord: String(uid), until: { $gt: new Date() } }).lean();
+    const plans = await TmPlan.find({ discord: String(uid), $or: [{ remaining: { $gt: 0 } }, { owed: { $gt: 0 } }] }).lean();
+    return { until: c ? c.until : null, open: new Set(plans.flatMap(x => x.cats || [])) };
+}
+async function shopListFor(uid, list) {
+    const r = await shopRules(uid);
+    return list.map(p => Object.assign(shopDecorate(p), {
+        lockUntil: r.until && shopCats(p).includes('points') ? r.until : null,
+        instBlocked: shopCats(p).some(c => r.open.has(c))
+    }));
+}
+// أي تعديل من الإدارة يوصل للكل فوراً
+app.use(['/api/superadmin/shop', '/api/superadmin/tamara'], (req, res, next) => {
+    if (req.method !== 'GET') res.on('finish', bumpActivity);
+    next();
+});
+
 app.get('/api/shop/products', checkMaintenance, async (req, res) => {
     if (!req.isAuthenticated()) return res.json([]);
-    try { res.json((await ShopProduct.find({ active: true }).sort({ price: 1, createdAt: 1 }).lean()).map(shopDecorate)); } catch (e) { res.json([]); }
+    try { res.json(await shopListFor(req.user.id, await ShopProduct.find({ active: true }).sort({ price: 1, createdAt: 1 }).lean())); } catch (e) { res.json([]); }
 });
 
 app.get('/api/superadmin/shop/products', isBankSuperAdmin, async (req, res) => {
@@ -2417,6 +2440,11 @@ app.delete('/api/superadmin/shop/products/:id', isBankSuperAdmin, async (req, re
 
 app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
     if (!req.isAuthenticated()) return res.json({ success: false, msg: "يجب تسجيل الدخول" });
+    const uid = String(req.user.id);
+    if (shopBusy.has(uid)) return res.json({ success: false, msg: "طلبك السابق لسا يتنفذ" });
+    shopBusy.add(uid);
+    const sendJson = res.json.bind(res);
+    res.json = body => { shopBusy.delete(uid); return sendJson(body); }; // يفك القفل بعد ما يخلص التنفيذ
     try {
         if (!INTERNAL_API_KEY) return res.json({ success: false, msg: "الربط مع فلاش غير مفعّل: INTERNAL_API_KEY غير مضبوط على خدمة البنك" });
         const id = String(req.body.id || '');
@@ -2432,6 +2460,9 @@ app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
         if (await getLoanSuspension(req.user.id)) return res.json({ success: false, msg: "🚫 خدماتك موقوفة بسبب قرض منتهي لم يُسدَّد. سدّد القرض أولاً." });
 
         const inst = req.body.installment === true;
+        const cats = shopCats(p), rules = await shopRules(uid);
+        if (cats.includes('points') && rules.until) return res.json({ success: false, msg: `ما تقدر تشتري نقاط إلا بعد ${rules.until.toLocaleDateString('ar-SA-u-ca-gregory', { day: 'numeric', month: 'long', year: 'numeric' })}` });
+        if (inst && cats.some(c => rules.open.has(c))) return res.json({ success: false, msg: "عندك تقسيط مفتوح من نفس النوع، خلصه أول" });
         if (inst) {
             if (!(p.installmentMonths > 0)) return res.json({ success: false, msg: "هذا المنتج ما عليه تقسيط" });
             if (await tmOverdue(req.user.id)) return res.json({ success: false, msg: "عليك قسط متأخر، سدده أولاً" });
@@ -2462,8 +2493,9 @@ app.post('/api/shop/buy', checkMaintenance, async (req, res) => {
             return res.json({ success: false, msg: `ما تم الشراء وما انخصم منك شي.\nالسبب: ${e.message}` });
         }
 
+        if (cats.includes('points')) await ShopCooldown.updateOne({ discord: uid }, { until: tmAddMonths(new Date(), SHOP_POINTS_MONTHS) }, { upsert: true });
         if (inst) {
-            await TmPlan.create({ discord: acc.discord, discordTag: acc.discordTag, name: p.name, amount: p.price, remaining: p.price, months: p.installmentMonths });
+            await TmPlan.create({ cats, discord: acc.discord, discordTag: acc.discordTag, name: p.name, amount: p.price, remaining: p.price, months: p.installmentMonths });
             await Notification.create({ discord: acc.discord, message: `🛒 قسّطت «${p.name}» (${p.price.toLocaleString()} $) على ${p.installmentMonths} شهر.`, type: 'success' });
             await BankLog.create({ action: 'shop_purchase', description: `شراء بالتقسيط «${p.name}» بمبلغ ${p.price.toLocaleString()} $ على ${p.installmentMonths} شهر`, performedBy: acc.discord, performedByTag: acc.discordTag });
             bumpActivity();
@@ -3195,6 +3227,7 @@ app.delete('/api/superadmin/accounts/:id', isBankSuperAdmin, async (req, res) =>
         await Account.findByIdAndDelete(req.params.id);
         await Loan.deleteMany({ discord: userDiscordId });
         await TmPlan.deleteMany({ discord: userDiscordId });
+        await ShopCooldown.deleteMany({ discord: userDiscordId });
         await Notification.deleteMany({ discord: userDiscordId });
         await CardRequest.deleteMany({ discord: userDiscordId });
         await SupportTicket.deleteMany({ discord: userDiscordId });
@@ -3444,6 +3477,7 @@ const TmPlan = mongoose.model('TmPlan', new mongoose.Schema({
     discord: String, discordTag: String, name: String,
     amount: Number, remaining: Number, months: Number,
     status: { type: String, default: 'approved' }, // approved / paid
+    cats: [String],                                // نوع المنتج (نقاط، إجازة...)
     owed: { type: Number, default: 0 },            // اللي نزل بالسالب وما وصل المخزن بعد
     approvedAt: { type: Date, default: Date.now }
 }));
@@ -3572,7 +3606,7 @@ app.get('/api/tamara/me', checkMaintenance, async (req, res) => {
         if (!acc) return res.json({ success: false, msg: 'ليس لديك حساب' });
         const debts = (await tmDebts(req.user.id)).map(d => ({ id: String(d._id), kind: d.kind, name: d.name, amount: d.amount, remaining: d.remaining, rows: tmSchedule(d) }));
         const history = await Transaction.find({ fromDiscord: req.user.id, type: { $in: ['installment_pay', 'loan_pay'] } }).sort({ createdAt: -1 }).limit(30).lean();
-        const products = (await ShopProduct.find({ active: true }).sort({ price: 1 }).lean()).map(shopDecorate);
+        const products = await shopListFor(req.user.id, await ShopProduct.find({ active: true }).sort({ price: 1 }).lean());
         const senior = (await getBankRole(req.user.id)) === 'super_admin';
         const out = { success: true, balance: acc.balance, savings: acc.savingsBalance || 0, debts, history, products, senior, monthsList: TM_MONTHS };
         if (senior) {
@@ -4317,7 +4351,8 @@ function tmClient() {
         home: function () {
             var total = data.debts.reduce(function (a, d) { return a + d.remaining; }, 0);
             var next = data.debts.map(function (d) { return { d: d, r: nextRow(d) }; }).filter(function (x) { return x.r; }).sort(function (a, b) { return new Date(a.r.due) - new Date(b.r.due); })[0];
-            return '<div class="box"><div class="mut">اللي باقي عليك</div><div class="big">' + money(total) + '</div><div class="mut">رصيدك ' + money(data.balance) + ' — التوفير ' + money(data.savings) + '</div>' + (data.balance < 0 ? '<div class="late">رصيدك بالسالب، أي مبلغ يجيك يروح للسداد.</div>' : '') + (total > 0 ? '<div class="row"><button class="go" data-a="pay" data-id="*">سدد الأقساط</button></div>' : '') + '</div>'
+            var lock = data.products.find(function (p) { return p.lockUntil; });
+            return (lock ? '<div class="box"><div class="mut">تقدر تشتري نقاط بعد</div><h3 data-until="' + lock.lockUntil + '"></h3></div>' : '') + '<div class="box"><div class="mut">اللي باقي عليك</div><div class="big">' + money(total) + '</div><div class="mut">رصيدك ' + money(data.balance) + ' — التوفير ' + money(data.savings) + '</div>' + (data.balance < 0 ? '<div class="late">رصيدك بالسالب، أي مبلغ يجيك يروح للسداد.</div>' : '') + (total > 0 ? '<div class="row"><button class="go" data-a="pay" data-id="*">سدد الأقساط</button></div>' : '') + '</div>'
                 + (next ? '<h3>أقرب قسط: ' + day(next.r.due) + '</h3>' + debtHtml(next.d, false) : empty('ما عليك أقساط. تقدر تشتري بالتقسيط من صفحة المنتجات.'));
         },
         plans: function () { return data.debts.length ? data.debts.map(function (d) { return debtHtml(d, true); }).join('') : empty('ما عندك خطط تقسيط حالياً.'); },
@@ -4326,7 +4361,7 @@ function tmClient() {
             if (!list.length) return empty('ما فيه منتجات بالتقسيط حالياً.');
             return list.map(function (p) {
                 return '<div class="box"><div class="row"><div><h3>' + esc(p.name) + '</h3><div class="mut">' + esc(p.effectLabel) + '</div></div><b>' + money(p.price) + '</b></div><div class="row"><span>' + p.installmentMonths + ' شهر، تقريباً ' + money(Math.floor(p.price / p.installmentMonths)) + ' بالشهر</span>'
-                    + (p.soldOut ? '<span class="late">نفد</span>' : '<button class="go" data-a="buy" data-id="' + p._id + '">قسّطها</button>') + '</div></div>';
+                    + (p.soldOut ? '<span class="late">نفد</span>' : p.lockUntil ? '<span class="late">⏳ <span data-until="' + p.lockUntil + '"></span></span>' : p.instBlocked ? '<span class="mut">عندك تقسيط من نفس النوع</span>' : '<button class="go" data-a="buy" data-id="' + p._id + '">قسّطها</button>') + '</div></div>';
             }).join('');
         },
         log: function () { return data.history.length ? '<div class="box">' + data.history.map(function (t) { return '<div class="row"><div>' + esc(t.note) + '<div class="mut">' + day(t.createdAt) + '</div></div><b>' + money(t.amount) + '</b></div>'; }).join('') + '</div>' : empty('ما فيه دفعات مسجلة.'); },
@@ -4343,12 +4378,13 @@ function tmClient() {
         var tabs = [['home', 'الرئيسية'], ['plans', 'أقساطي'], ['shop', 'المنتجات'], ['log', 'دفعاتي'], ['how', 'الشرح']];
         if (data.senior) tabs.push(['admin', 'للكبار']);
         el.querySelector('nav').innerHTML = tabs.map(function (t) { return '<button data-a="tab" data-id="' + t[0] + '" class="' + (t[0] === tab ? 'on' : '') + '">' + t[1] + '</button>'; }).join('');
-        el.querySelector('main').innerHTML = pages[tab]();
+        var h = pages[tab](), m = el.querySelector('main');
+        if (m._h !== h) { m._h = h; m.innerHTML = h; tick(); }
     }
     async function load() {
         try {
             var d = await (await fetch('/api/tamara/me')).json();
-            if (!d.success) { el.querySelector('main').innerHTML = empty(esc(d.msg || 'تعذر التحميل')); return; }
+            if (!d.success) { el.querySelector('main')._h = null; el.querySelector('main').innerHTML = empty(esc(d.msg || 'تعذر التحميل')); return; }
             data = d; paint();
         } catch (e) { el.querySelector('main').innerHTML = empty('تعذر الاتصال، ارجع وافتح الصفحة مرة ثانية.'); }
     }
@@ -4361,12 +4397,27 @@ function tmClient() {
         busy = false;
         await load();
         try { loadDashboard(); } catch (e) {}
+        try { loadShop(); } catch (e) {}
     }
+    // العداد المباشر (للمتجر ولتمارا)
+    function tick() {
+        document.querySelectorAll('[data-until]').forEach(function (x) {
+            var s = Math.floor((new Date(x.getAttribute('data-until')) - Date.now()) / 1000);
+            if (s <= 0) { x.removeAttribute('data-until'); x.textContent = 'انتهت المهلة'; try { loadShop(); } catch (e) {} window.tmRefresh(); return; }
+            var two = function (n) { return (n < 10 ? '0' : '') + n; };
+            x.textContent = Math.floor(s / 86400) + ' يوم و ' + two(Math.floor(s % 86400 / 3600)) + ':' + two(Math.floor(s % 3600 / 60)) + ':' + two(s % 60);
+        });
+    }
+    setInterval(tick, 1000);
+    window.tmRefresh = function () {
+        var a = document.activeElement;
+        if (el.classList.contains('on') && data && !busy && !document.querySelector('.ui-ov') && !(a && a.tagName === 'SELECT')) load();
+    };
     window.tmOpen = function () {
         var banner = document.getElementById('sim-warning-banner');
         el.style.top = banner ? Math.max(0, banner.getBoundingClientRect().bottom) + 'px' : '0';
         tab = 'home'; el.classList.add('on');
-        el.querySelector('main').innerHTML = empty('جاري التحميل...'); el.querySelector('nav').innerHTML = '';
+        el.querySelector('main')._h = null; el.querySelector('main').innerHTML = empty('جاري التحميل...'); el.querySelector('nav').innerHTML = '';
         load();
     };
     window.tmBuy = async function (id) {
@@ -6883,6 +6934,7 @@ app.use(async (req, res) => {
                 document.querySelectorAll('.custom-modal').forEach(function(m) { if (getComputedStyle(m).display !== 'none') modalOpen = true; });
                 if (typing || modalOpen) { pendingSilentRefresh = true; return; }
                 pendingSilentRefresh = false;
+                if (window.tmRefresh) window.tmRefresh();
                 const pg = document.querySelector('.page.active');
                 if (!pg) return;
                 const id = pg.id.replace('page-', '');
@@ -6890,6 +6942,7 @@ app.use(async (req, res) => {
                 if (id === 'dashboard' || id === 'savings') loadDashboard();
                 else if (id === 'loans') { loadLoanInfo(); loadDashboard(); }
                 else if (id === 'history') loadHistory();
+                else if (id === 'shop') loadShop();
                 else if (id === 'notifications') loadNotifications();
                 else if (id === 'cards') loadMyCards();
                 else if (id === 'transfer') loadDashboard();
@@ -6916,8 +6969,9 @@ app.use(async (req, res) => {
             } else {
                 foot = sold
                     ? '<button class="btn shop-buy-off" disabled>Sold out</button>'
+                    : p.lockUntil ? '<button class="btn shop-buy-off" disabled>⏳ <span data-until="' + p.lockUntil + '"></span></button>'
                     : '<button class="btn btn-green" style="padding:6px 16px;" data-id="' + p._id + '" onclick="shBuy(this.dataset.id)">🛒 شراء</button>'
-                    + (p.installmentMonths ? '<button class="btn btn-blue" style="padding:6px 16px;" data-id="' + p._id + '" onclick="tmBuy(this.dataset.id)">💳 تقسيط ' + p.installmentMonths + ' شهر</button>' : '');
+                    + (p.installmentMonths && p.instBlocked ? '<button class="btn shop-buy-off" disabled>عندك تقسيط من نفس النوع</button>' : p.installmentMonths ? '<button class="btn btn-blue" style="padding:6px 16px;" data-id="' + p._id + '" onclick="tmBuy(this.dataset.id)">💳 تقسيط ' + p.installmentMonths + ' شهر</button>' : '');
             }
             return '<div class="shop-card' + (p.active === false ? ' off' : '') + (sold ? ' sold' : '') + '">'
                 + '<div class="shop-img">' + img + overlay + '</div>'
@@ -6937,7 +6991,8 @@ app.use(async (req, res) => {
                 var list = await (await fetch('/api/shop/products')).json();
                 window.shCache = Array.isArray(list) ? list : [];
                 if (!window.shCache.length) { box.innerHTML = '<div class="card" style="text-align:center; color:#64748b; grid-column:1/-1;">المتجر فاضي حالياً، ترقّب منتجات جديدة 🛒</div>'; return; }
-                box.innerHTML = window.shCache.map(function (p) { return shCardHtml(p, false); }).join('');
+                var h = window.shCache.map(function (p) { return shCardHtml(p, false); }).join('');
+                if (box._h !== h || !box.querySelector('.shop-card')) { box._h = h; box.innerHTML = h; }
             } catch (e) {
                 box.innerHTML = '<div class="card" style="text-align:center; color:#fca5a5; grid-column:1/-1;">تعذر تحميل المتجر، حدّث الصفحة</div>';
             }
@@ -6963,7 +7018,8 @@ app.use(async (req, res) => {
             window.shAdminCache = Array.isArray(list) ? list : [];
             var head = '<div class="sh-adm-head"><div><b>🛒 منتجات المتجر</b><small>' + window.shAdminCache.length + ' / 50 منتج</small></div><button class="btn btn-green" onclick="shEdit()">➕ إضافة منتج</button></div>';
             if (!window.shAdminCache.length) { box.innerHTML = head + '<div class="card" style="text-align:center; color:#64748b;">ما فيه منتجات بعد، اضغط «إضافة منتج».</div>'; return; }
-            box.innerHTML = head + '<div class="shop-grid">' + window.shAdminCache.map(function (p) { return shCardHtml(p, true); }).join('') + '</div>';
+            var h = head + '<div class="shop-grid">' + window.shAdminCache.map(function (p) { return shCardHtml(p, true); }).join('') + '</div>';
+            if (box._h !== h || !box.querySelector('.shop-grid')) { box._h = h; box.innerHTML = h; }
         }
         function shCompress(file, cb) {
             var fr = new FileReader();
