@@ -1990,7 +1990,7 @@ app.post('/api/flashpay/auth', fpRoute(async (req, res, uid) => {
     res.json({ success: true, token });
 }));
 app.post(['/api/account/transfer', '/api/account/loan/request', '/api/account/loan/pay', '/api/shop/buy', '/api/tamara/pay'], (req, res, next) => {
-    const k = req.get('x-flash-pay'), t = fpTokens.get(k);
+    const k = (req.body || {}).fpToken, t = fpTokens.get(k);
     fpTokens.delete(k);
     if (t && req.isAuthenticated() && t.uid === String(req.user.id) && t.exp > Date.now()) return next();
     res.json({ success: false, msg: 'لازم تأكد العملية بـ Flash Pay' });
@@ -4651,7 +4651,7 @@ function fpClient() {
         try {
             var token = await flow(await call('/api/flashpay/status'));
             if (!token) return no('تم إلغاء الدفع');
-            return await real(url, Object.assign({}, opts, { headers: Object.assign({}, opts.headers, { 'x-flash-pay': token }) }));
+            return await real(url, Object.assign({}, opts, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign(JSON.parse(opts.body || '{}'), { fpToken: token })) }));
         } finally { busy = false; }
     };
 }
