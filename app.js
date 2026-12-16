@@ -1959,7 +1959,8 @@ async function fpReady(uid) {
 }
 app.get('/api/flashpay/status', fpRoute(async (req, res, uid) => {
     const w = await fpReady(uid);
-    res.json({ success: true, added: !!w, hasCard: !!(await fpCard(uid)), last4: w ? w.card.slice(-4) : '' });
+    const c = await fpCard(uid);
+    res.json({ success: true, added: !!w, hasCard: !!c, last4: w ? w.card.slice(-4) : '', number: !w && c ? fpNum(c.cardNumber) : '' });
 }));
 app.post('/api/flashpay/add', checkMaintenance, fpRoute(async (req, res, uid) => {
     const c = await fpCard(uid);
@@ -4586,7 +4587,7 @@ function fpClient() {
             function val(i) { return ov.querySelectorAll('input')[i].value.trim(); }
             function stepCard() {
                 var num;
-                sheet('<h4>ضع بطاقتك في Flash Pay</h4>' + card('••••') + '<input inputmode="numeric" maxlength="19" placeholder="رقم البطاقة" autocomplete="off">', async function () {
+                sheet('<h4>ضع بطاقتك في Flash Pay</h4>' + card('••••').replace(/<span dir="ltr">[^<]*<\/span>/, '<span dir="ltr" style="font-size:20px;letter-spacing:2px;-webkit-user-select:all;user-select:all">' + String(status.number || '').replace(/(.{4})/g, '$1 ').trim() + '</span>') + '<input inputmode="numeric" maxlength="19" placeholder="رقم البطاقة" autocomplete="off">', async function () {
                     num = val(0);
                     if (num.length < 16) return fail('اكتب رقم البطاقة كامل');
                     sheet('<h4>كلمة سر البطاقة</h4><input type="password" inputmode="numeric" autocomplete="off" placeholder="••••">', async function () {
