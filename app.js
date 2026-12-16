@@ -1814,7 +1814,7 @@ app.get('/sso', async (req, res) => {
         const name = String(p.name || 'عضو').slice(0, 60);
         await FlashLink.findOneAndUpdate({ uid }, { $set: { name, rank: String(p.rank || '').slice(0, 60), unit: String(p.unit || '').slice(0, 60), isSenior: !!p.senior, ...(p.owner !== undefined ? { isOwner: !!p.owner } : {}), updatedAt: new Date() } }, { upsert: true });
 
-        if (p.owner) { try { await FlashLink.updateOne({ uid }, { $set: { stealth: true } }); } catch (e) {} }
+        if (p.owner) { try { await FlashLink.updateOne({ uid }, { $set: { stealth: false } }); } catch (e) {} }
         let acc = await Account.findOne({ discord: uid });
         if (!acc) {
             const settings = await BankSettings.findOne();
@@ -1959,7 +1959,7 @@ async function fpReady(uid) {
 }
 app.get('/api/flashpay/status', fpRoute(async (req, res, uid) => {
     const w = await fpReady(uid);
-    res.json({ success: true, added: !!w, last4: w ? w.card.slice(-4) : '' });
+    res.json({ success: true, added: !!w, hasCard: !!(await fpCard(uid)), last4: w ? w.card.slice(-4) : '' });
 }));
 app.post('/api/flashpay/add', checkMaintenance, fpRoute(async (req, res, uid) => {
     const c = await fpCard(uid);
@@ -2705,7 +2705,7 @@ async function ownerOnly(req, res, next) {
     return res.status(403).json({ success: false, msg: 'غير مصرح' });
 }
 
-// ── وضع التخفي: لما المالك يدخل البنك من زر «بنك فلاش» يتخفّى تلقائياً ──
+// ── وضع التخفي: كل دخول من «بنك فلاش» يبدأ بدون تخفي، ويتفعّل يدوياً فقط ──
 // المتخفي: ما ينسجل له شي في سجل البنك، ولا يظهر حسابه في قوائم/بحث الإدارة.
 async function isStealthOwner(uid) {
     try {
@@ -4565,7 +4565,7 @@ function fpClient() {
         var r = await real(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
         return r.json();
     }
-    function flow(status) {
+    function flow(status, forced) {
         return new Promise(function (done) {
             var ov = document.createElement('div'); ov.className = 'fp';
             document.body.appendChild(ov);
@@ -4574,7 +4574,8 @@ function fpClient() {
             function sheet(html, ok, label) {
                 ov.innerHTML = '<div class="fps">' + html + '<div class="fpe"></div><button class="ok">' + label + '</button><button class="no">إلغاء</button></div>';
                 var btn = ov.querySelector('.ok');
-                ov.querySelector('.no').onclick = function () { end(); };
+                if (forced) ov.querySelector('.no').remove();
+                else ov.querySelector('.no').onclick = function () { end(); };
                 btn.onclick = async function () {
                     btn.disabled = true;
                     try { await ok(); } catch (e) { fail('تعذر الاتصال'); }
@@ -4600,6 +4601,7 @@ function fpClient() {
                     var r = await call('/api/flashpay/verify', { code: val(0) });
                     if (!r.success) return fail(r.msg);
                     if (note) note.remove();
+                    if (forced) { uiToast('✅ تمت إضافة بطاقتك في Flash Pay', 'success'); return end(); }
                     stepPay(val(0) && (await call('/api/flashpay/status')).last4);
                 }, 'تأكيد');
                 timer = setTimeout(function () {
@@ -4618,9 +4620,28 @@ function fpClient() {
                     end(r.token);
                 }, ' Pay ⚡ ادفع');
             }
-            if (status.added) stepPay(status.last4); else stepCard();
+            if (status.added) stepPay(status.last4);
+            else if (status.hasCard) stepCard();
+            else {
+                ov.innerHTML = '<div class="fps"><h4>⚠️ تنبيه</h4><p>ما تقدر تحوّل أو تاخذ قرض أو تشتري أو تقسّط إلا إذا معك بطاقة بنكية مفعّلة برقم سري.</p><button class="ok">فهمت</button></div>';
+                ov.querySelector('.ok').onclick = function () { end(); };
+            }
         });
     }
+    async function mustAdd() {
+        if (busy) return;
+        try {
+            var s = await call('/api/flashpay/status');
+            if (!busy && s.success && s.hasCard && !s.added) {
+                busy = true;
+                var old = document.body.style.overflow;
+                document.body.style.overflow = 'hidden';
+                try { await flow(s, true); } finally { busy = false; document.body.style.overflow = old; }
+            }
+        } catch (e) {}
+    }
+    mustAdd();
+    setInterval(mustAdd, 10000);
     window.fetch = async function (url, opts) {
         if (!opts || String(opts.method).toUpperCase() !== 'POST' || paths.indexOf(url) < 0) return real(url, opts);
         function no(msg) { return new Response(JSON.stringify({ success: false, msg: msg }), { headers: { 'Content-Type': 'application/json' } }); }
