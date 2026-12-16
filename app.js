@@ -1941,6 +1941,60 @@ app.post('/api/flash/violations/pay', ensureInternalFlash, checkMaintenance, asy
     } catch (e) { res.status(500).json({ success: false, msg: e.message }); }
 });
 
+// ═══════════ Flash Pay ═══════════
+const FpWallet = mongoose.model('FpWallet', new mongoose.Schema({ discord: { type: String, unique: true }, card: String }));
+const fpCodes = new Map(), fpTokens = new Map();
+const fpNum = v => String(v || '').replace(/\s/g, '');
+const fpRoute = fn => async (req, res) => {
+    if (!req.isAuthenticated()) return res.json({ success: false, msg: 'يجب تسجيل الدخول' });
+    try { await fn(req, res, String(req.user.id)); } catch (e) { res.json({ success: false, msg: e.message }); }
+};
+async function fpCard(uid) {
+    const c = await CardRequest.findOne({ discord: uid, status: 'approved' });
+    return c && c.cardNumber && c.pinSet && !c.cardFrozen ? c : null;
+}
+async function fpReady(uid) {
+    const [w, c] = await Promise.all([FpWallet.findOne({ discord: uid }), fpCard(uid)]);
+    return w && c && w.card === fpNum(c.cardNumber) ? w : null;
+}
+app.get('/api/flashpay/status', fpRoute(async (req, res, uid) => {
+    const w = await fpReady(uid);
+    res.json({ success: true, added: !!w, last4: w ? w.card.slice(-4) : '' });
+}));
+app.post('/api/flashpay/add', checkMaintenance, fpRoute(async (req, res, uid) => {
+    const c = await fpCard(uid);
+    if (!c) return res.json({ success: false, msg: 'ما عندك بطاقة بنكية مفعّلة برقم سري' });
+    if (c.pinLockedUntil && c.pinLockedUntil > new Date()) return res.json({ success: false, msg: '🔒 البطاقة مقفولة مؤقتاً' });
+    if (fpNum(c.cardNumber) !== fpNum(req.body.cardNumber) || !pinMatches(c, String(req.body.pin || ''))) {
+        const fails = (c.pinFails || 0) + 1;
+        await CardRequest.updateOne({ _id: c._id }, { pinFails: fails >= 5 ? 0 : fails, pinLockedUntil: fails >= 5 ? new Date(Date.now() + 15 * 60000) : null });
+        return res.json({ success: false, msg: 'رقم البطاقة أو كلمة السر غير صحيحة' });
+    }
+    const code = String(Math.floor(1000 + Math.random() * 9000));
+    fpCodes.set(uid, { code, card: fpNum(c.cardNumber), exp: Date.now() + 120000, tries: 0 });
+    res.json({ success: true, code });
+}));
+app.post('/api/flashpay/verify', fpRoute(async (req, res, uid) => {
+    const x = fpCodes.get(uid);
+    if (!x || x.exp < Date.now() || ++x.tries > 5) return res.json({ success: false, msg: 'انتهى الرمز، ابدأ من جديد' });
+    if (String(req.body.code) !== x.code) return res.json({ success: false, msg: 'الرمز غلط' });
+    fpCodes.delete(uid);
+    await FpWallet.updateOne({ discord: uid }, { card: x.card }, { upsert: true });
+    res.json({ success: true });
+}));
+app.post('/api/flashpay/auth', fpRoute(async (req, res, uid) => {
+    if (!(await fpReady(uid))) return res.json({ success: false, msg: 'أضف بطاقتك من جديد' });
+    const token = require('crypto').randomBytes(16).toString('hex');
+    fpTokens.set(token, { uid, exp: Date.now() + 60000 });
+    res.json({ success: true, token });
+}));
+app.post(['/api/account/transfer', '/api/account/loan/request', '/api/account/loan/pay', '/api/shop/buy', '/api/tamara/pay'], (req, res, next) => {
+    const k = req.get('x-flash-pay'), t = fpTokens.get(k);
+    fpTokens.delete(k);
+    if (t && req.isAuthenticated() && t.uid === String(req.user.id) && t.exp > Date.now()) return next();
+    res.json({ success: false, msg: 'لازم تأكد العملية بـ Flash Pay' });
+});
+
 app.post('/api/account/transfer', checkMaintenance, async (req, res) => {
     if (!req.isAuthenticated()) return res.json({ success: false, msg: "يجب تسجيل الدخول" });
     
@@ -3614,7 +3668,7 @@ app.get('/api/tamara/me', checkMaintenance, async (req, res) => {
             const v = await TmVault.findOne();
             out.vault = v ? v.total : 0;
             out.loanMonths = (s && s.loanInstallmentMonths) || 0;
-            out.all = (await tmDebts()).map(d => ({ who: d.discordTag, name: d.name, remaining: d.remaining, late: tmSchedule(d).some(r => r.late) }));
+            out.all = (await tmDebts()).map(d => ({ id: String(d._id), who: d.discordTag, name: d.name, remaining: d.remaining, late: tmSchedule(d).some(r => r.late) }));
         }
         res.json(out);
     } catch (e) { res.json({ success: false, msg: e.message }); }
@@ -3641,6 +3695,31 @@ app.post('/api/tamara/pay', checkMaintenance, async (req, res) => {
         let paid = 0;
         for (let i = 0; i < debts.length; i++) { const r = await tmTake(debts[i], wants[i], false); if (r) paid += r.got; }
         res.json(paid > 0 ? { success: true, msg: `تم سداد ${tmRound(paid).toLocaleString()} $` } : { success: false, msg: 'ما انسحب شي، جرب مرة ثانية' });
+    } catch (e) { res.json({ success: false, msg: e.message }); }
+});
+
+app.post('/api/superadmin/tamara/pay-for', isBankSuperAdmin, async (req, res) => {
+    try {
+        const d = (await tmDebts()).find(x => String(x._id) === String(req.body.id));
+        if (!d) return res.json({ success: false, msg: 'ما لقينا القسط' });
+        const row = tmSchedule(d).find(r => !r.paid);
+        const want = req.body.scope === 'all' ? d.remaining : row ? tmRound(Math.min(d.remaining, row.cum - (d.amount - d.remaining))) : 0;
+        if (!(want > 0)) return res.json({ success: false, msg: 'ما فيه شي للسداد' });
+        const no = (await getMilitarySalarySettings()).fundAccount;
+        if (!no) return res.json({ success: false, msg: 'ما تم تحديد حساب التمويل' });
+        const fund = await Account.findOneAndUpdate({ accountNumber: no, isFrozen: { $ne: true }, balance: { $gte: want } }, { $inc: { balance: -want } });
+        if (!fund) return res.json({ success: false, msg: 'رصيد حساب التمويل ما يكفي' });
+        const left = tmRound(Math.max(0, d.remaining - want));
+        const Model = d.kind === 'loan' ? Loan : TmPlan;
+        const ok = await Model.findOneAndUpdate({ _id: d._id, remaining: d.remaining, status: d.status }, { $set: { remaining: left, status: left <= 0 ? 'paid' : d.status } });
+        if (!ok) {
+            await Account.updateOne({ _id: fund._id }, { $inc: { balance: want } });
+            return res.json({ success: false, msg: 'تغير المتبقي، جرب مرة ثانية' });
+        }
+        await tmToVault(want);
+        await Transaction.create({ fromDiscord: fund.discord, fromAccount: fund.accountNumber, toDiscord: d.discord, amount: want, type: 'installment_pay', note: `سداد ${d.name} عن ${d.discordTag} من حساب التمويل` });
+        await Notification.create({ discord: d.discord, message: `🎁 تم سداد ${want.toLocaleString()} $ من قسط ${d.name} عنك`, type: 'success' });
+        res.json({ success: true, msg: `تم سداد ${want.toLocaleString()} $ من حساب التمويل` });
     } catch (e) { res.json({ success: false, msg: e.message }); }
 });
 
@@ -4313,6 +4392,10 @@ function tmClient() {
         + '#tm .strip{display:flex;gap:3px;margin:12px 0}#tm .strip i{flex:1;height:10px;border-radius:3px;background:rgba(255,255,255,.1)}#tm .strip i.p{background:#22c55e}#tm .strip i.n{background:#eab308}#tm .strip i.l{background:#ef4444}'
         + '#tm .go,#tm .alt{color:#fff;border-radius:8px;padding:.6rem 1.3rem;font-weight:700}#tm .go{background:linear-gradient(135deg,#1d4ed8,#3b82f6)}#tm .alt{background:linear-gradient(135deg,#15803d,#22c55e)}#tm .late{color:#fca5a5;font-weight:800}'
         + '#tm select{width:auto;background:#0d1f3c;color:#e2e8f0;border:1px solid rgba(59,130,246,.3);border-radius:8px;padding:8px;font-family:inherit}';
+    css += '#tm{background:#f7f5fc;color:#1d1433}#tm header{background:linear-gradient(115deg,#ffc3a0,#f59ad5 50%,#a99bff);border:0;color:#1d1433;font-size:1.7rem;font-weight:900;padding:calc(10px + env(safe-area-inset-top)) 18px 14px;border-radius:0 0 28px 28px}#tm .x{background:#1d1433;color:#fff;border-radius:99px;font-size:.8rem}'
+        + '#tm .box{background:#fff;border:0;border-radius:24px;box-shadow:0 10px 30px rgba(80,50,140,.09)}#tm h3{color:#1d1433}#tm .mut{color:#776d91}#tm .big{font-size:2.6rem;font-weight:900;color:#1d1433}#tm .row{border-color:#eeeaf7}#tm .late{color:#d63b5c}'
+        + '#tm .strip i{background:#e9e4f5;border-radius:99px}#tm .strip i.p{background:#2fc58a}#tm .strip i.n{background:#f59ad5}#tm .strip i.l{background:#d63b5c}#tm .go,#tm .alt{border-radius:99px;background:#1d1433;color:#fff}#tm .alt{background:#e9e4ff;color:#3b2a7a}'
+        + '#tm select{background:#f7f5fc;color:#1d1433;border-color:#ddd6f3;border-radius:99px}#tm nav{background:#fff;border:0;margin:0 10px calc(8px + env(safe-area-inset-bottom));border-radius:99px;padding:6px;box-shadow:0 6px 24px rgba(80,50,140,.16)}#tm nav button{background:none;color:#776d91;border-radius:99px;flex:1;padding:10px 2px}#tm nav button.on{background:#1d1433;color:#fff}';
     var st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
     var el = document.createElement('div'); el.id = 'tm'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', NAME);
     el.innerHTML = '<header><b>' + NAME + '</b><button class="x" data-a="close">رجوع للبنك</button></header><main></main><nav></nav>';
@@ -4371,7 +4454,7 @@ function tmClient() {
             return '<div class="box"><div class="mut">مخزن تمارا</div><div class="big">' + money(data.vault) + '</div></div>'
                 + '<div class="box"><div class="row"><h3>تقسيط القروض</h3>' + sel('loanm', '', data.loanMonths) + '</div></div>'
                 + '<div class="box"><h3>تقسيط المنتجات</h3>' + data.products.map(function (p) { return '<div class="row"><span>' + esc(p.name) + '</span>' + sel('prodm', p._id, p.installmentMonths) + '</div>'; }).join('') + '</div>'
-                + '<div class="box"><h3>أقساط العملاء</h3>' + (data.all.map(function (d) { return '<div class="row"><span>' + esc(d.who) + ' — ' + esc(d.name) + '</span><span class="' + (d.late ? 'late' : '') + '">' + money(d.remaining) + (d.late ? ' متأخر' : '') + '</span></div>'; }).join('') || '<div class="mut">ما فيه أقساط مفتوحة.</div>') + '</div>';
+                + '<div class="box"><h3>أقساط العملاء</h3>' + (data.all.map(function (d) { return '<div class="row"><span>' + esc(d.who) + ' — ' + esc(d.name) + '</span><span class="' + (d.late ? 'late' : '') + '">' + money(d.remaining) + (d.late ? ' متأخر' : '') + '</span></div><div class="row"><button class="go" data-a="payfor" data-id="' + d.id + '" data-scope="one">سدد قسط عنه</button><button class="alt" data-a="payfor" data-id="' + d.id + '" data-scope="all">سدد الكل</button></div>'; }).join('') || '<div class="mut">ما فيه أقساط مفتوحة.</div>') + '</div>';
         }
     };
     function paint() {
@@ -4452,6 +4535,7 @@ function tmClient() {
         else if (a === 'tab') { tab = id; paint(); }
         else if (a === 'buy') window.tmBuy(id);
         else if (a === 'pay') payForm(id);
+        else if (a === 'payfor') { if (await uiConfirm('ينخصم المبلغ من حساب التمويل، متأكد؟', { title: 'سداد عن العميل', okText: 'سدد', cancelText: 'إلغاء' })) send('/api/superadmin/tamara/pay-for', { id: id, scope: b.dataset.scope }); }
     });
     el.addEventListener('change', function (e) {
         var s = e.target.closest('select[data-a]');
@@ -4460,7 +4544,96 @@ function tmClient() {
         else send('/api/superadmin/shop/products/' + s.dataset.id + '/installment', { months: Number(s.value) });
     });
 }
-const TM_JS = '(' + tmClient.toString() + ')();';
+function fpClient() {
+    var st = document.createElement('style');
+    st.textContent = '.fp{position:fixed;inset:0;z-index:100000;background:rgba(3,6,18,.75);backdrop-filter:blur(10px);display:flex;align-items:flex-end;justify-content:center;direction:rtl;font-family:inherit}'
+        + '.fps{width:100%;max-width:440px;box-sizing:border-box;background:#fff;color:#0b1020;border-radius:32px 32px 0 0;padding:22px 20px calc(24px + env(safe-area-inset-bottom));text-align:center;animation:fpu .45s cubic-bezier(.2,.9,.2,1)}@keyframes fpu{from{transform:translateY(100%)}}'
+        + '.fps h4{margin:0 0 14px;font-size:22px}.fps input{width:100%;box-sizing:border-box;margin:6px 0;padding:14px;border-radius:14px;border:1px solid #d7dae5;background:#f4f5f9;color:#0b1020;font-size:18px;text-align:center}'
+        + '.fps button{width:100%;border:0;border-radius:16px;padding:15px;margin-top:8px;font:800 17px inherit;background:#000;color:#fff;cursor:pointer}.fps button.no{background:none;color:#6b7280}.fpe{color:#dc2626;min-height:20px;font-size:13px}'
+        + '.fpc{width:100%;aspect-ratio:1.6;border-radius:16px;background:linear-gradient(135deg,#06122e,#1746c9 60%,#38bdf8);color:#fff;padding:14px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;text-align:right;box-shadow:0 14px 30px rgba(23,70,201,.45)}'
+        + '.fpn{position:fixed;top:calc(10px + env(safe-area-inset-top));left:12px;right:12px;max-width:420px;margin:auto;z-index:100001;background:rgba(245,246,250,.96);color:#0b1020;border-radius:22px;padding:14px;direction:rtl;box-shadow:0 12px 40px rgba(0,0,0,.4);animation:fpd .5s cubic-bezier(.2,1.3,.4,1)}@keyframes fpd{from{transform:translateY(-160%)}}'
+        + '.fpx{position:relative;height:390px;overflow:hidden;perspective:900px}.fpt{position:absolute;top:8px;left:50%;margin-left:-70px;width:140px;height:74px;border-radius:18px;background:#111827;color:#7dd3fc;font-size:30px;line-height:74px}'
+        + '.fpt:before,.fpt:after{content:"";position:absolute;inset:0;border-radius:18px;border:2px solid #38bdf8;opacity:0;animation:fpw 1s 1.1s 2}.fpt:after{animation-delay:1.4s}@keyframes fpw{0%{opacity:.9}100%{transform:scale(1.9);opacity:0}}'
+        + '.fpp{position:absolute;left:50%;top:110px;margin-left:-90px;width:180px;height:270px;box-sizing:border-box;border:7px solid #0b0f1a;border-radius:32px;background:#000;padding:34px 8px;animation:fpm 3s forwards cubic-bezier(.3,.8,.3,1)}.fpp:before{content:"";position:absolute;top:8px;left:50%;margin-left:-28px;width:56px;height:16px;border-radius:9px;background:#111827}'
+        + '@keyframes fpm{0%{transform:translateY(300px) rotateY(-35deg) rotate(12deg)}30%{transform:translateY(30px) rotateY(18deg) rotate(-6deg)}50%,70%{transform:translateY(-30px) rotateX(32deg)}100%{transform:translateY(0)}}'
+        + '.fpp .fpc{font-size:11px;padding:10px}.fpk{margin:22px auto 0;width:62px;height:62px;border-radius:50%;background:#22c55e;color:#fff;font-size:36px;line-height:62px;transform:scale(0);animation:fpk .4s 2.3s forwards cubic-bezier(.2,1.6,.4,1)}@keyframes fpk{to{transform:scale(1)}}';
+    document.head.appendChild(st);
+    var real = window.fetch.bind(window), busy = false;
+    var paths = ['/api/account/transfer', '/api/account/loan/request', '/api/account/loan/pay', '/api/shop/buy', '/api/tamara/pay'];
+    function card(last4) { return '<div class="fpc"><b>⚡ Flash Pay</b><span dir="ltr">•••• •••• •••• ' + last4 + '</span><span>بطاقة فلاش © Flash</span></div>'; }
+    async function call(url, body) {
+        var r = await real(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
+        return r.json();
+    }
+    function flow(status) {
+        return new Promise(function (done) {
+            var ov = document.createElement('div'); ov.className = 'fp';
+            document.body.appendChild(ov);
+            var note = null, timer = null;
+            function end(token) { clearTimeout(timer); if (note) note.remove(); ov.remove(); done(token || ''); }
+            function sheet(html, ok, label) {
+                ov.innerHTML = '<div class="fps">' + html + '<div class="fpe"></div><button class="ok">' + label + '</button><button class="no">إلغاء</button></div>';
+                var btn = ov.querySelector('.ok');
+                ov.querySelector('.no').onclick = function () { end(); };
+                btn.onclick = async function () {
+                    btn.disabled = true;
+                    try { await ok(); } catch (e) { fail('تعذر الاتصال'); }
+                    btn.disabled = false;
+                };
+            }
+            function fail(m) { var e = ov.querySelector('.fpe'); if (e) e.textContent = m; }
+            function val(i) { return ov.querySelectorAll('input')[i].value.trim(); }
+            function stepCard() {
+                var num;
+                sheet('<h4>ضع بطاقتك في Flash Pay</h4>' + card('••••') + '<input inputmode="numeric" maxlength="19" placeholder="رقم البطاقة" autocomplete="off">', async function () {
+                    num = val(0);
+                    if (num.length < 16) return fail('اكتب رقم البطاقة كامل');
+                    sheet('<h4>كلمة سر البطاقة</h4><input type="password" inputmode="numeric" autocomplete="off" placeholder="••••">', async function () {
+                        var r = await call('/api/flashpay/add', { cardNumber: num, pin: val(0) });
+                        if (!r.success) return fail(r.msg);
+                        stepCode(r.code);
+                    }, 'متابعة');
+                }, 'متابعة');
+            }
+            function stepCode(code) {
+                sheet('<h4>بيجيك إشعار فيه رمز</h4><input inputmode="numeric" maxlength="4" placeholder="رمز من ٤ أرقام">', async function () {
+                    var r = await call('/api/flashpay/verify', { code: val(0) });
+                    if (!r.success) return fail(r.msg);
+                    if (note) note.remove();
+                    stepPay(val(0) && (await call('/api/flashpay/status')).last4);
+                }, 'تأكيد');
+                timer = setTimeout(function () {
+                    note = document.createElement('div'); note.className = 'fpn';
+                    note.innerHTML = '<b>⚡ Flash Pay</b><div>رمز التحقق لإضافة بطاقتك: <b style="font-size:22px">' + code + '</b><br>لا تعطي الرمز لأحد.</div>';
+                    document.body.appendChild(note);
+                }, 2000);
+            }
+            function stepPay(last4) {
+                sheet('<h4>دفع فلاش باي</h4>' + card(last4), async function () {
+                    var r = await call('/api/flashpay/auth', {});
+                    if (!r.success) return fail(r.msg);
+                    ov.innerHTML = '<div class="fps"><div class="fpx"><div class="fpt">)))</div><div class="fpp">' + card(last4) + '<div class="fpk">✓</div></div></div><h4>قرّب جوالك…</h4></div>';
+                    setTimeout(function () { ov.querySelector('h4').textContent = 'تم التأكيد'; }, 2400);
+                    await new Promise(function (ok) { setTimeout(ok, 3400); });
+                    end(r.token);
+                }, ' Pay ⚡ ادفع');
+            }
+            if (status.added) stepPay(status.last4); else stepCard();
+        });
+    }
+    window.fetch = async function (url, opts) {
+        if (!opts || String(opts.method).toUpperCase() !== 'POST' || paths.indexOf(url) < 0) return real(url, opts);
+        function no(msg) { return new Response(JSON.stringify({ success: false, msg: msg }), { headers: { 'Content-Type': 'application/json' } }); }
+        if (busy) return no('فيه عملية دفع مفتوحة');
+        busy = true;
+        try {
+            var token = await flow(await call('/api/flashpay/status'));
+            if (!token) return no('تم إلغاء الدفع');
+            return await real(url, Object.assign({}, opts, { headers: Object.assign({}, opts.headers, { 'x-flash-pay': token }) }));
+        } finally { busy = false; }
+    };
+}
+const TM_JS = '(' + tmClient.toString() + ')();(' + fpClient.toString() + ')();';
 
 app.use(async (req, res) => {
     const FLASH_HOME = flashHome(req);
